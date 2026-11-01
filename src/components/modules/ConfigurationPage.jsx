@@ -2,8 +2,8 @@ import React, { useState, useEffect, useRef } from 'react';
 import { useParams } from 'react-router-dom';
 import { motion } from 'framer-motion';
 import { 
-  Plus, Trash2, Edit, CreditCard, ToggleLeft, 
-  ToggleRight, ShieldCheck, Loader2, Image as ImageIcon, Users, Percent, Tag
+  Plus, Edit, CreditCard, ToggleLeft, 
+  ToggleRight, ShieldCheck, Loader2, Image as ImageIcon, Users, Percent, Tag, Calendar, DollarSign, Wallet, Save
 } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -16,6 +16,21 @@ import {
   DialogTitle,
   DialogFooter,
 } from "@/components/ui/dialog";
+
+const MONTHS = [
+  { value: '01', label: 'Enero' },
+  { value: '02', label: 'Febrero' },
+  { value: '03', label: 'Marzo' },
+  { value: '04', label: 'Abril' },
+  { value: '05', label: 'Mayo' },
+  { value: '06', label: 'Junio' },
+  { value: '07', label: 'Julio' },
+  { value: '08', label: 'Agosto' },
+  { value: '09', label: 'Septiembre' },
+  { value: '10', label: 'Octubre' },
+  { value: '11', label: 'Noviembre' },
+  { value: '12', label: 'Diciembre' },
+];
 
 const ConfigurationPage = () => {
   const { branchId } = useParams();
@@ -38,6 +53,32 @@ const ConfigurationPage = () => {
   const [isEmpDialogOpen, setIsEmpDialogOpen] = useState(false);
   const [empName, setEmpName] = useState('');
 
+  // Initial Cash State
+  const getCurrentMonthString = () => {
+    const now = new Date();
+    const year = now.getFullYear();
+    const month = String(now.getMonth() + 1).padStart(2, '0');
+    return `${year}-${month}`;
+  };
+
+  const [selectedMonth, setSelectedMonth] = useState(getCurrentMonthString());
+  const [initialCashData, setInitialCashData] = useState({});
+  const [loadingCash, setLoadingCash] = useState(false);
+  const [savingCash, setSavingCash] = useState(false);
+
+  // Helper functions for thousand formatting (.)
+  const formatNumber = (value) => {
+    if (value === null || value === undefined || value === '') return '';
+    const cleanValue = String(value).replace(/\D/g, '');
+    if (!cleanValue) return '';
+    return Number(cleanValue).toLocaleString('es-AR');
+  };
+
+  const parseNumber = (value) => {
+    if (!value) return '';
+    return value.toString().replace(/\./g, '');
+  };
+
   useEffect(() => {
     if (branchId) {
       fetchConfig();
@@ -45,6 +86,12 @@ const ConfigurationPage = () => {
       fetchEmployees();
     }
   }, [branchId]);
+
+  useEffect(() => {
+    if (branchId && selectedMonth) {
+      fetchInitialCash(branchId, selectedMonth);
+    }
+  }, [branchId, selectedMonth, paymentMethods]);
 
   const fetchConfig = async () => {
     const { data } = await supabase.from('branches').select('*').eq('id', branchId).single();
@@ -60,6 +107,77 @@ const ConfigurationPage = () => {
   const fetchEmployees = async () => {
     const { data } = await supabase.from('employees').select('*').eq('branch_id', branchId).eq('is_active', true);
     setEmployees(data || []);
+  };
+
+  const fetchInitialCash = async (bId, month) => {
+    setLoadingCash(true);
+    try {
+      const { data, error } = await supabase
+        .from('branch_initial_cash')
+        .select('*')
+        .eq('branch_id', bId)
+        .eq('month', month);
+
+      if (error) throw error;
+
+      const cashMap = {};
+      paymentMethods.forEach(m => {
+        cashMap[m.name] = '';
+      });
+
+      if (data) {
+        data.forEach(item => {
+          cashMap[item.payment_method] = item.initial_amount;
+        });
+      }
+
+      setInitialCashData(cashMap);
+    } catch (error) {
+      console.error("Error fetching initial cash:", error);
+    } finally {
+      setLoadingCash(false);
+    }
+  };
+
+  const handleCashChange = (methodName, value) => {
+    setInitialCashData(prev => ({
+      ...prev,
+      [methodName]: value
+    }));
+  };
+
+  const handleSaveInitialCash = async (e) => {
+    e.preventDefault();
+    if (!branchId || !selectedMonth) return;
+
+    setSavingCash(true);
+    try {
+      const upsertPayloads = paymentMethods.map(method => ({
+        branch_id: branchId,
+        month: selectedMonth,
+        payment_method: method.name,
+        initial_amount: parseFloat(parseNumber(initialCashData[method.name])) || 0,
+        updated_at: new Date().toISOString()
+      }));
+
+      for (const payload of upsertPayloads) {
+        const { error } = await supabase
+          .from('branch_initial_cash')
+          .upsert(payload, { onConflict: 'branch_id,month,payment_method' });
+
+        if (error) throw error;
+      }
+
+      toast({
+        title: "Caja Inicial Guardada",
+        description: `Se actualizaron los saldos iniciales para ${selectedMonth}.`,
+      });
+    } catch (error) {
+      console.error("Error saving initial cash:", error);
+      toast({ title: "Error", description: error.message, variant: "destructive" });
+    } finally {
+      setSavingCash(false);
+    }
   };
 
   const handleLogoUpload = async (event) => {
@@ -95,11 +213,6 @@ const ConfigurationPage = () => {
       ...formData,
       installments: [...(formData.installments || []), { quantity: 1, adjustment: 0 }]
     });
-  };
-
-  const removeInstallmentRow = (index) => {
-    const newInstallments = formData.installments.filter((_, i) => i !== index);
-    setFormData({ ...formData, installments: newInstallments });
   };
 
   const updateInstallment = (index, field, value) => {
@@ -157,13 +270,22 @@ const ConfigurationPage = () => {
     }
   };
 
-  const deleteEmployee = async (id) => {
-    if (!confirm("¿Eliminar empleado?")) return;
-    await supabase.from('employees').update({ is_active: false }).eq('id', id);
-    fetchEmployees();
+  if (loading && !branchData) return <div className="h-96 flex items-center justify-center"><Loader2 className="animate-spin text-indigo-600" /></div>;
+
+  // Desglosar selectedMonth (YYYY-MM) para los selects personalizados
+  const [currentYear, currentMonthNum] = selectedMonth.split('-');
+
+  const handleYearChange = (newYear) => {
+    setSelectedMonth(`${newYear}-${currentMonthNum}`);
   };
 
-  if (loading && !branchData) return <div className="h-96 flex items-center justify-center"><Loader2 className="animate-spin text-indigo-600" /></div>;
+  const handleMonthChange = (newMonth) => {
+    setSelectedMonth(`${currentYear}-${newMonth}`);
+  };
+
+  // Años disponibles (desde 3 años atrás hasta 2 años adelante)
+  const currentActualYear = new Date().getFullYear();
+  const yearsList = [currentActualYear - 2, currentActualYear - 1, currentActualYear, currentActualYear + 1, currentActualYear + 2];
 
   return (
     <motion.div initial={{ opacity: 0, y: 20 }} animate={{ opacity: 1, y: 0 }} className="space-y-6 max-w-5xl mx-auto pb-10 px-4">
@@ -180,6 +302,85 @@ const ConfigurationPage = () => {
             <input type="file" ref={fileInputRef} className="hidden" onChange={handleLogoUpload} />
             <Button onClick={() => fileInputRef.current?.click()} disabled={uploadingLogo}>Cambiar Logo</Button>
           </div>
+        </div>
+      </div>
+
+      {/* Caja Inicial / Arqueo de Apertura por Mes */}
+      <div className="bg-white rounded-xl shadow-sm border border-gray-200 overflow-hidden">
+        <div className="p-4 border-b bg-gray-50/50 flex flex-col md:flex-row justify-between items-start md:items-center gap-4">
+          <div className="flex items-center gap-2">
+            <Wallet className="w-5 h-5 text-indigo-600" />
+            <div>
+              <h2 className="font-bold text-gray-900">Caja Inicial (Apertura de Mes)</h2>
+              <p className="text-xs text-gray-500">Dinero o saldo de arranque para cada método de pago este mes.</p>
+            </div>
+          </div>
+
+          {/* Selectores Limpios de Mes y Año (Sin botón Borrar nativo) */}
+          <div className="flex items-center gap-2 border rounded-md px-3 py-1.5 bg-white">
+            <Calendar className="w-4 h-4 text-gray-400 shrink-0" />
+            <select
+              value={currentMonthNum}
+              onChange={(e) => handleMonthChange(e.target.value)}
+              className="text-sm outline-none bg-transparent cursor-pointer font-medium text-gray-700"
+            >
+              {MONTHS.map((m) => (
+                <option key={m.value} value={m.value}>{m.label}</option>
+              ))}
+            </select>
+            <span className="text-gray-300">/</span>
+            <select
+              value={currentYear}
+              onChange={(e) => handleYearChange(e.target.value)}
+              className="text-sm outline-none bg-transparent cursor-pointer font-medium text-gray-700"
+            >
+              {yearsList.map((y) => (
+                <option key={y} value={y}>{y}</option>
+              ))}
+            </select>
+          </div>
+        </div>
+
+        <div className="p-6">
+          {loadingCash ? (
+            <div className="text-center py-6 text-gray-400 flex items-center justify-center gap-2">
+              <Loader2 className="animate-spin w-5 h-5 text-indigo-600" /> Cargando saldos iniciales...
+            </div>
+          ) : paymentMethods.length === 0 ? (
+            <div className="text-center py-6 text-gray-400 text-sm">
+              Primero debes agregar métodos de pago más abajo para configurar su caja inicial.
+            </div>
+          ) : (
+            <form onSubmit={handleSaveInitialCash} className="space-y-6">
+              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+                {paymentMethods.map(method => (
+                  <div key={method.id} className="p-4 border rounded-lg bg-gray-50/40 space-y-2">
+                    <label className="text-sm font-medium text-gray-700 flex items-center justify-between">
+                      <span className="truncate">{method.name}</span>
+                      <DollarSign className="w-4 h-4 text-gray-400 shrink-0" />
+                    </label>
+                    <div className="relative">
+                      <span className="absolute inset-y-0 left-0 pl-3 flex items-center text-gray-400 text-sm">$</span>
+                      <Input 
+                        type="text"
+                        className="pl-7 text-sm bg-white"
+                        value={formatNumber(initialCashData[method.name])}
+                        onChange={e => handleCashChange(method.name, parseNumber(e.target.value))}
+                        placeholder="0"
+                      />
+                    </div>
+                  </div>
+                ))}
+              </div>
+
+              <div className="flex justify-end">
+                <Button type="submit" className="bg-indigo-600 hover:bg-indigo-700 text-white" disabled={savingCash}>
+                  {savingCash ? <Loader2 className="animate-spin w-4 h-4 mr-2" /> : <Save className="w-4 h-4 mr-2" />}
+                  Guardar Caja Inicial ({selectedMonth})
+                </Button>
+              </div>
+            </form>
+          )}
         </div>
       </div>
 
@@ -200,7 +401,7 @@ const ConfigurationPage = () => {
                 <p className="font-bold text-sm text-gray-900">{p.label}</p>
                 <p className="text-xs text-gray-500">{p.desc}</p>
               </div>
-              <button onClick={() => togglePermission(p.id)}>
+              <button type="button" onClick={() => togglePermission(p.id)}>
                 {branchData?.[p.id] ? <ToggleRight className="w-10 h-10 text-green-600" /> : <ToggleLeft className="w-10 h-10 text-gray-300" />}
               </button>
             </div>
@@ -218,9 +419,8 @@ const ConfigurationPage = () => {
           <div className="p-4 space-y-2">
             {employees.length === 0 && <p className="text-sm text-gray-400 text-center py-4">No hay empleados registrados.</p>}
             {employees.map(emp => (
-              <div key={emp.id} className="flex justify-between items-center p-3 border rounded-lg hover:bg-gray-50">
+              <div key={emp.id} className="flex justify-between items-center p-3 border rounded-lg bg-gray-50/50">
                 <span className="font-medium text-gray-700">{emp.name}</span>
-                <Button variant="ghost" size="sm" onClick={() => deleteEmployee(emp.id)}><Trash2 className="w-4 h-4 text-red-500" /></Button>
               </div>
             ))}
           </div>
@@ -260,7 +460,6 @@ const ConfigurationPage = () => {
                   <td className="px-6 py-4 text-right">
                     <div className="flex justify-end gap-2">
                       <Button variant="ghost" size="icon" onClick={() => openMethodDialog(m)}><Edit className="w-4 h-4 text-gray-400" /></Button>
-                      <Button variant="ghost" size="icon" onClick={() => {if(confirm("¿Eliminar?")) supabase.from('payment_methods').delete().eq('id', m.id).then(fetchPaymentMethods)}}><Trash2 className="w-4 h-4 text-red-400" /></Button>
                     </div>
                   </td>
                 </tr>
@@ -291,7 +490,7 @@ const ConfigurationPage = () => {
               <Input value={formData.name} onChange={(e) => setFormData({...formData, name: e.target.value})} placeholder="Efectivo, Visa, Transferencia..." />
             </div>
 
-            {/* Sistema Anterior: Descuento Global */}
+            {/* Descuento Global */}
             <div>
               <label className="text-xs font-bold text-gray-500 uppercase flex items-center gap-1">
                 <Tag className="w-3 h-3" /> Descuento Global (%)
@@ -336,26 +535,17 @@ const ConfigurationPage = () => {
                         />
                       </div>
                     </div>
-                    <Button 
-                      variant="ghost" 
-                      size="icon" 
-                      className="mt-4 h-8 w-8 text-red-400" 
-                      onClick={() => removeInstallmentRow(index)}
-                    >
-                      <Trash2 className="w-4 h-4" />
-                    </Button>
                   </div>
                 ))}
                 {(!formData.installments || formData.installments.length === 0) && (
                   <p className="text-[10px] text-gray-400 text-center py-2">Sin cuotas específicas.</p>
                 )}
               </div>
-              <p className="text-[10px] text-gray-400 italic"></p>
             </div>
           </div>
           <DialogFooter>
-            <Button variant="ghost" onClick={() => setIsDialogOpen(false)}>Cancelar</Button>
-            <Button onClick={handleSavePaymentMethod} className="bg-indigo-600 text-white">Guardar Cambios</Button>
+            <Button type="button" variant="ghost" onClick={() => setIsDialogOpen(false)}>Cancelar</Button>
+            <Button type="button" onClick={handleSavePaymentMethod} className="bg-indigo-600 text-white">Guardar Cambios</Button>
           </DialogFooter>
         </DialogContent>
       </Dialog>
