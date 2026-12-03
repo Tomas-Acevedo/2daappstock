@@ -204,9 +204,16 @@ const OrdersPage = () => {
         .order("created_at", { ascending: false })
         .range(from, to);
 
-      if (term) query = query.or(`client_name.ilike.%${term}%,notes.ilike.%${term}%`);
-      if (dateFilter.start) query = query.gte("order_date", `${dateFilter.start}T00:00:00-03:00`);
-      if (dateFilter.end) query = query.lte("order_date", `${dateFilter.end}T23:59:59-03:00`);
+      if (term) {
+  query = query.or(`client_name.ilike.%${term}%,notes.ilike.%${term}%`);
+} else {
+  if (dateFilter.start) {
+    query = query.gte("order_date", `${dateFilter.start}T00:00:00-03:00`);
+  }
+  if (dateFilter.end) {
+    query = query.lte("order_date", `${dateFilter.end}T23:59:59-03:00`);
+  }
+}
 
       const { data, count, error } = await query;
 
@@ -250,10 +257,16 @@ const OrdersPage = () => {
           .order("id", { ascending: true })
           .range(offset, offset + PAGE - 1);
 
-        if (term) query = query.or(`client_name.ilike.%${term}%,notes.ilike.%${term}%`);
-        if (dateFilter.start) query = query.gte("order_date", `${dateFilter.start}T00:00:00-03:00`);
-        if (dateFilter.end) query = query.lte("order_date", `${dateFilter.end}T23:59:59-03:00`);
-
+        if (term) {
+  query = query.or(`client_name.ilike.%${term}%,notes.ilike.%${term}%`);
+} else {
+  if (dateFilter.start) {
+    query = query.gte("order_date", `${dateFilter.start}T00:00:00-03:00`);
+  }
+  if (dateFilter.end) {
+    query = query.lte("order_date", `${dateFilter.end}T23:59:59-03:00`);
+  }
+}
         const { data, error } = await query;
         if (error) throw error;
         if (!data || data.length === 0) break;

@@ -1,7 +1,8 @@
+
 import { openDB } from "idb";
 
 const DB_NAME = "gestify_offline_db";
-const DB_VERSION = 4; // ✅ Subimos versión para crear employees + attendance_logs
+const DB_VERSION = 4; // Subimos versión para crear employees + attendance_logs
 
 export async function initOfflineDb() {
   return openDB(DB_NAME, DB_VERSION, {
@@ -58,17 +59,15 @@ export async function initOfflineDb() {
         st.createIndex("sale_id", "sale_id");
       }
 
-      // ✅ NUEVO: Employees (para Jornadas offline)
+      // Employees (para Jornadas offline)
       if (!db.objectStoreNames.contains("employees")) {
         const st = db.createObjectStore("employees", { keyPath: "id" });
         st.createIndex("branch_id", "branch_id");
       } else {
-        // Por si existía sin índice
-        const st = db.transaction?.objectStore?.("employees"); // no siempre disponible acá, por eso abajo no dependemos
-        // (no hacemos nada en upgrade si ya existe; la mayoría de casos va a entrar por "create")
+        const st = db.transaction?.objectStore?.("employees");
       }
 
-      // ✅ NUEVO: Attendance logs (para Jornadas offline)
+      // Attendance logs (para Jornadas offline)
       if (!db.objectStoreNames.contains("attendance_logs")) {
         const st = db.createObjectStore("attendance_logs", { keyPath: "id" });
         st.createIndex("branch_id", "branch_id");
@@ -87,22 +86,33 @@ async function putMany(storeName, rows) {
   await tx.done;
 }
 
-export async function cacheProducts(rows) { return putMany("products", rows || []); }
-export async function cacheCategories(rows) { return putMany("categories", rows || []); }
-export async function cachePaymentMethods(rows) { return putMany("payment_methods", rows || []); }
-export async function cacheBranches(rows) { return putMany("branches", rows || []); }
+export async function cacheProducts(rows) {
+  return putMany("products", rows || []);
+}
 
-// ✅ NUEVO: cacheEmployees (lo usa JornadasPage)
+export async function cacheCategories(rows) {
+  return putMany("categories", rows || []);
+}
+
+export async function cachePaymentMethods(rows) {
+  return putMany("payment_methods", rows || []);
+}
+
+export async function cacheBranches(rows) {
+  return putMany("branches", rows || []);
+}
+
+// Cache de empleados
 export async function cacheEmployees(rows) {
   return putMany("employees", rows || []);
 }
 
-// ✅ NUEVO: cacheAttendance (lo usa JornadasPage)  ✅ ESTE ERA EL ERROR
+// Cache de asistencia
 export async function cacheAttendance(rows) {
   return putMany("attendance_logs", rows || []);
 }
 
-// Cache Orders mejorado: Reemplazo total para evitar "fantasmas"
+// Cache Orders: reemplazo total para evitar registros fantasma
 export async function cacheOrders(rows) {
   const db = await initOfflineDb();
   const tx = db.transaction("orders", "readwrite");
@@ -136,7 +146,7 @@ export async function deleteLocalCashExpense(id) {
   await db.delete("cash_expenses", id);
 }
 
-// ✅ CORRECCIÓN: Cache de ítems usando add para autoincremento
+// Cache de ítems usando add para autoincremento
 export async function cacheSalesAndItems(salesRows) {
   const db = await initOfflineDb();
   const txS = db.transaction("sales_cache", "readwrite");
@@ -148,7 +158,7 @@ export async function cacheSalesAndItems(salesRows) {
 
     if (sale_items) {
       for (const it of sale_items) {
-        const { id, ...itemData } = it; // Descartamos ID real para el autoincrement
+        const { id, ...itemData } = it;
         await txI.store.add({ ...itemData, sale_id: sale.id });
       }
     }
@@ -237,6 +247,8 @@ function inDateRange(orderDateIso, start, end) {
   return true;
 }
 
+// Obtener pedidos offline
+// Con búsqueda ignora fechas; sin búsqueda respeta Desde/Hasta.
 export async function getOrdersOffline({
   branchId,
   currentPage = 1,
@@ -247,11 +259,18 @@ export async function getOrdersOffline({
   let all = await getAll("orders");
   all = (all || []).filter(o => o.branch_id === branchId);
 
-  if (searchTerm) {
-    all = all.filter(o => includesCI(o.client_name, searchTerm) || includesCI(o.notes, searchTerm));
-  }
+  const term = String(searchTerm || "").trim();
 
-  all = all.filter(o => inDateRange(o.order_date, dateFilter?.start, dateFilter?.end));
+  if (term) {
+    all = all.filter(o =>
+      includesCI(o.client_name, term) ||
+      includesCI(o.notes, term)
+    );
+  } else {
+    all = all.filter(o =>
+      inDateRange(o.order_date, dateFilter?.start, dateFilter?.end)
+    );
+  }
 
   all.sort((a, b) => {
     const ad = String(a.order_date || "");
@@ -267,12 +286,35 @@ export async function getOrdersOffline({
   return { rows: pageRows, totalCount };
 }
 
-export async function computeOrdersSummaryOffline({ branchId, dateFilter = { start: "", end: "" } }) {
+// Resumen de pedidos offline
+export async function computeOrdersSummaryOffline({
+  branchId,
+  dateFilter = { start: "", end: "" },
+  searchTerm = "",
+}) {
   let all = await getAll("orders");
-  all = (all || []).filter(o => o.branch_id === branchId && inDateRange(o.order_date, dateFilter?.start, dateFilter?.end));
+  all = (all || []).filter(o => o.branch_id === branchId);
 
-  const pendingARS = all.filter(o => o.currency === "ARS").reduce((acc, o) => acc + Number(o.pending_amount || 0), 0);
-  const pendingUSD = all.filter(o => o.currency === "USD").reduce((acc, o) => acc + Number(o.pending_amount || 0), 0);
+  const term = String(searchTerm || "").trim();
+
+  if (term) {
+    all = all.filter(o =>
+      includesCI(o.client_name, term) ||
+      includesCI(o.notes, term)
+    );
+  } else {
+    all = all.filter(o =>
+      inDateRange(o.order_date, dateFilter?.start, dateFilter?.end)
+    );
+  }
+
+  const pendingARS = all
+    .filter(o => o.currency === "ARS")
+    .reduce((acc, o) => acc + Number(o.pending_amount || 0), 0);
+
+  const pendingUSD = all
+    .filter(o => o.currency === "USD")
+    .reduce((acc, o) => acc + Number(o.pending_amount || 0), 0);
 
   return { pendingARS, pendingUSD };
 }
