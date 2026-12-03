@@ -1,13 +1,13 @@
-
-import React, { useState, useEffect, useCallback, useMemo } from 'react';
+import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import { useParams } from 'react-router-dom';
 import { motion, AnimatePresence } from 'framer-motion';
-import { 
-  Plus, Search, FileText, Eye, Edit, Trash2, 
-  Calendar, Package, Info, Loader2, StickyNote, ShieldCheck, Wrench
+import {
+  Plus, Search, FileText, Eye, Edit, Trash2,
+  Calendar, Package, Loader2, StickyNote, ShieldCheck, Wrench,
+  ChevronLeft, ChevronRight
 } from 'lucide-react';
 import { Button } from '@/components/ui/button';
-import { Input } from '@/components/ui/input'; 
+import { Input } from '@/components/ui/input';
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter, DialogTrigger } from "@/components/ui/dialog";
 import { supabase } from '@/lib/customSupabaseClient';
 import { toast } from '@/components/ui/use-toast';
@@ -38,6 +38,17 @@ const CHECKLIST_ITEMS = [
   { id: 'biometrics', label: 'Huella / FaceID' }
 ];
 
+// Rango del mes actual en hora Argentina (getArgentinaDate devuelve 'YYYY-MM-DD')
+const getCurrentMonthRange = () => {
+  const [y, m] = getArgentinaDate().split('-').map(Number);
+  const lastDay = new Date(y, m, 0).getDate();
+  const mm = String(m).padStart(2, '0');
+  return { start: `${y}-${mm}-01`, end: `${y}-${mm}-${String(lastDay).padStart(2, '0')}` };
+};
+
+// Quita caracteres que rompen el filtro .or() de Supabase
+const sanitizeSearch = (s) => (s || '').replace(/[,%()*]/g, ' ').trim();
+
 const OrdersPage = () => {
   const { branchId } = useParams();
   const { online, syncing } = useOffline();
@@ -46,17 +57,22 @@ const OrdersPage = () => {
   const [loading, setLoading] = useState(true);
   const [isDialogOpen, setIsDialogOpen] = useState(false);
   const [products, setProducts] = useState([]);
-  
+
   const [editingOrder, setEditingOrder] = useState(null);
   const [selectedOrder, setSelectedOrder] = useState(null);
   const [isDetailsOpen, setIsDetailsOpen] = useState(false);
-  
-  const [dateFilter, setDateFilter] = useState({ start: '', end: '' });
-  const [searchTerm, setSearchTerm] = useState('');
+
+  // Filtros: por defecto el mes actual
+  const [dateFilter, setDateFilter] = useState(getCurrentMonthRange);
+  const [searchInput, setSearchInput] = useState('');   // lo que se escribe
+  const [searchTerm, setSearchTerm] = useState('');     // lo que se consulta (con debounce)
   const [currentPage, setCurrentPage] = useState(1);
   const [totalCount, setTotalCount] = useState(0);
   const [summary, setSummary] = useState({ pendingARS: 0, pendingUSD: 0 });
-  const itemsPerPage = 15;
+  const itemsPerPage = 20;
+  const requestIdRef = useRef(0);
+
+  const totalPages = Math.max(1, Math.ceil(totalCount / itemsPerPage));
 
   const [productSearch, setProductSearch] = useState('');
   const [branchDetails, setBranchDetails] = useState({ name: '', logo_url: '', address: '', tel: '' });
@@ -64,11 +80,11 @@ const OrdersPage = () => {
   const defaultChecklist = CHECKLIST_ITEMS.reduce((acc, item) => ({ ...acc, [item.id]: false }), {});
 
   const [orderForm, setOrderForm] = useState({
-    client_name: '', products: [], custom_products: [], 
+    client_name: '', products: [], custom_products: [],
     currency: 'ARS', paid_amount: 0, order_date: getArgentinaDate(), notes: '',
     metadata: {
       has_warranty: false,
-      warranty_days: 30,       // ← NUEVO: días de garantía, default 30
+      warranty_days: 30,
       is_repair: false,
       checklist: defaultChecklist
     }
@@ -85,6 +101,30 @@ const OrdersPage = () => {
       default: return 'bg-red-100 text-red-700';
     }
   };
+
+  // Debounce del buscador + vuelve a la página 1
+  useEffect(() => {
+    const t = setTimeout(() => {
+      setSearchTerm(searchInput);
+      setCurrentPage(1);
+    }, 350);
+    return () => clearTimeout(t);
+  }, [searchInput]);
+
+  const handleDateChange = (key, value) => {
+    setDateFilter(prev => ({ ...prev, [key]: value }));
+    setCurrentPage(1);
+  };
+
+  const goToPage = (p) => {
+    setCurrentPage(p);
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  };
+
+  // Si se borran pedidos y la página actual queda fuera de rango, retrocede
+  useEffect(() => {
+    if (currentPage > totalPages) setCurrentPage(totalPages);
+  }, [totalPages, currentPage]);
 
   const handleChecklistChange = (id) => {
     setOrderForm(prev => ({
@@ -105,13 +145,11 @@ const OrdersPage = () => {
       metadata: {
         ...prev.metadata,
         has_warranty: !prev.metadata?.has_warranty,
-        // Al activar garantía, si no hay días seteados usar 30 por defecto
         warranty_days: prev.metadata?.warranty_days || 30
       }
     }));
   };
 
-  // ← NUEVO: manejador para cambiar días de garantía
   const handleWarrantyDaysChange = (value) => {
     const days = parseInt(value, 10);
     if (isNaN(days) || days < 1) return;
@@ -135,17 +173,21 @@ const OrdersPage = () => {
   };
 
   const fetchOrders = useCallback(async () => {
+    const myRequest = ++requestIdRef.current;
     setLoading(true);
     try {
+      const term = sanitizeSearch(searchTerm);
+
       if (!online) {
         await initOfflineDb();
         const { rows, totalCount: count } = await getOrdersOffline({
           branchId,
           currentPage,
           itemsPerPage,
-          searchTerm,
+          searchTerm: term,
           dateFilter,
         });
+        if (myRequest !== requestIdRef.current) return;
         setOrders(rows || []);
         setTotalCount(count || 0);
         return;
@@ -162,43 +204,73 @@ const OrdersPage = () => {
         .order("created_at", { ascending: false })
         .range(from, to);
 
-      if (searchTerm) query = query.or(`client_name.ilike.%${searchTerm}%,notes.ilike.%${searchTerm}%`);
+      if (term) query = query.or(`client_name.ilike.%${term}%,notes.ilike.%${term}%`);
       if (dateFilter.start) query = query.gte("order_date", `${dateFilter.start}T00:00:00-03:00`);
       if (dateFilter.end) query = query.lte("order_date", `${dateFilter.end}T23:59:59-03:00`);
 
       const { data, count, error } = await query;
-      if (!error) {
-        setOrders(data || []);
-        setTotalCount(count || 0);
-        if (data) await cacheOrders(data);
+
+      // Ignora respuestas viejas
+      if (myRequest !== requestIdRef.current) return;
+
+      if (error) {
+        console.error(error);
+        toast({ title: "Error al cargar pedidos", description: error.message, variant: "destructive" });
+        return;
       }
+
+      setOrders(data || []);
+      setTotalCount(count || 0);
+      if (data) await cacheOrders(data);
     } finally {
-      setLoading(false);
+      if (myRequest === requestIdRef.current) setLoading(false);
     }
   }, [branchId, currentPage, itemsPerPage, searchTerm, dateFilter, online]);
 
   const fetchSummary = useCallback(async () => {
     try {
+      const term = sanitizeSearch(searchTerm);
+
       if (!online) {
-        const res = await computeOrdersSummaryOffline({ branchId, dateFilter });
+        const res = await computeOrdersSummaryOffline({ branchId, dateFilter, searchTerm: term });
         setSummary(res);
         return;
       }
 
-      let query = supabase.from("orders").select("pending_amount, currency").eq("branch_id", branchId);
-      if (dateFilter.start) query = query.gte("order_date", `${dateFilter.start}T00:00:00-03:00`);
-      if (dateFilter.end) query = query.lte("order_date", `${dateFilter.end}T23:59:59-03:00`);
+      // Trae todo en lotes de 1000 (límite de Supabase)
+      const PAGE = 1000;
+      let offset = 0;
+      let ars = 0, usd = 0;
 
-      const { data } = await query;
-      if (data) {
-        const ars = data.filter(o => o.currency === "ARS").reduce((acc, o) => acc + Number(o.pending_amount || 0), 0);
-        const usd = data.filter(o => o.currency === "USD").reduce((acc, o) => acc + Number(o.pending_amount || 0), 0);
-        setSummary({ pendingARS: ars, pendingUSD: usd });
+      while (true) {
+        let query = supabase
+          .from("orders")
+          .select("pending_amount, currency")
+          .eq("branch_id", branchId)
+          .order("id", { ascending: true })
+          .range(offset, offset + PAGE - 1);
+
+        if (term) query = query.or(`client_name.ilike.%${term}%,notes.ilike.%${term}%`);
+        if (dateFilter.start) query = query.gte("order_date", `${dateFilter.start}T00:00:00-03:00`);
+        if (dateFilter.end) query = query.lte("order_date", `${dateFilter.end}T23:59:59-03:00`);
+
+        const { data, error } = await query;
+        if (error) throw error;
+        if (!data || data.length === 0) break;
+
+        for (const o of data) {
+          const v = Number(o.pending_amount || 0);
+          if (o.currency === "USD") usd += v; else ars += v;
+        }
+        if (data.length < PAGE) break;
+        offset += PAGE;
       }
+
+      setSummary({ pendingARS: ars, pendingUSD: usd });
     } catch (e) {
       console.error(e);
     }
-  }, [branchId, dateFilter, online]);
+  }, [branchId, dateFilter, searchTerm, online]);
 
   useEffect(() => {
     const fetchBranchInfo = async () => {
@@ -208,7 +280,11 @@ const OrdersPage = () => {
     if (branchId) fetchBranchInfo();
   }, [branchId]);
 
-  useEffect(() => { if (branchId) { fetchOrders(); fetchSummary(); } }, [fetchOrders, fetchSummary]);
+  // Pedidos: se recargan al cambiar página, filtros o búsqueda
+  useEffect(() => { if (branchId) fetchOrders(); }, [branchId, fetchOrders]);
+
+  // Saldos: solo dependen de filtros y búsqueda (no de la página)
+  useEffect(() => { if (branchId) fetchSummary(); }, [branchId, fetchSummary]);
 
   useEffect(() => {
     if (!branchId || !online) return;
@@ -232,7 +308,7 @@ const OrdersPage = () => {
       const { data } = await supabase.from('products').select('*').eq('branch_id', branchId);
       if (data) setProducts(data);
     };
-    if(branchId) getProds();
+    if (branchId) getProds();
   }, [branchId]);
 
   const filteredInventoryProducts = useMemo(() => {
@@ -271,7 +347,6 @@ const OrdersPage = () => {
       return;
     }
 
-    // ← NUEVO: validación — si hay garantía, debe tener días
     if (orderForm.metadata?.has_warranty && (!orderForm.metadata?.warranty_days || orderForm.metadata.warranty_days < 1)) {
       toast({ title: "Error", description: "Ingresá la cantidad de días de garantía", variant: "destructive" });
       return;
@@ -290,7 +365,7 @@ const OrdersPage = () => {
       notes: orderForm.notes ? orderForm.notes.trim() : '',
       metadata: {
         has_warranty: !!orderForm.metadata?.has_warranty,
-        warranty_days: orderForm.metadata?.has_warranty ? (orderForm.metadata?.warranty_days || 30) : null, // ← NUEVO
+        warranty_days: orderForm.metadata?.has_warranty ? (orderForm.metadata?.warranty_days || 30) : null,
         is_repair: !!orderForm.metadata?.is_repair,
         checklist: orderForm.metadata?.is_repair ? (orderForm.metadata?.checklist || defaultChecklist) : defaultChecklist
       },
@@ -347,14 +422,14 @@ const OrdersPage = () => {
     setOrderForm({
       client_name: order.client_name,
       products: order.products || [],
-      custom_products: order.custom_products || [] ,
+      custom_products: order.custom_products || [],
       currency: order.currency || 'ARS',
       paid_amount: order.paid_amount || 0,
       notes: order.notes || '',
       order_date: order.order_date ? order.order_date.split('T')[0] : getArgentinaDate(),
       metadata: order.metadata ? {
         has_warranty: !!order.metadata.has_warranty,
-        warranty_days: order.metadata.warranty_days || 30, // ← NUEVO
+        warranty_days: order.metadata.warranty_days || 30,
         is_repair: !!order.metadata.is_repair,
         checklist: order.metadata.checklist || defaultChecklist
       } : { has_warranty: false, warranty_days: 30, is_repair: false, checklist: defaultChecklist }
@@ -363,17 +438,17 @@ const OrdersPage = () => {
   };
 
   const resetForm = () => {
-    setEditingOrder(null); 
+    setEditingOrder(null);
     setProductSearch('');
-    setOrderForm({ 
-      client_name: '', 
-      products: [], 
-      custom_products: [], 
-      currency: 'ARS', 
-      paid_amount: 0, 
-      order_date: getArgentinaDate(), 
+    setOrderForm({
+      client_name: '',
+      products: [],
+      custom_products: [],
+      currency: 'ARS',
+      paid_amount: 0,
+      order_date: getArgentinaDate(),
       notes: '',
-      metadata: { has_warranty: false, warranty_days: 30, is_repair: false, checklist: defaultChecklist } // ← NUEVO
+      metadata: { has_warranty: false, warranty_days: 30, is_repair: false, checklist: defaultChecklist }
     });
   };
 
@@ -394,7 +469,6 @@ const OrdersPage = () => {
     const hasWarranty = !!orderMetadata.has_warranty;
     const isRepair = !!orderMetadata.is_repair;
     const orderChecklist = orderMetadata.checklist || {};
-    // ← NUEVO: leer días de garantía del pedido, fallback a 30
     const warrantyDays = orderMetadata.warranty_days || 30;
 
     const half = Math.ceil(CHECKLIST_ITEMS.length / 2);
@@ -531,6 +605,20 @@ const OrdersPage = () => {
     });
   };
 
+  // Números de página con "…" entre saltos
+  const pageItems = useMemo(() => {
+    const items = [];
+    let prev = 0;
+    for (let p = 1; p <= totalPages; p++) {
+      if (p === 1 || p === totalPages || Math.abs(p - currentPage) <= 1) {
+        if (prev && p - prev > 1) items.push({ type: 'gap', key: `gap-${p}` });
+        items.push({ type: 'page', key: `page-${p}`, page: p });
+        prev = p;
+      }
+    }
+    return items;
+  }, [totalPages, currentPage]);
+
   return (
     <div className="space-y-6">
       <div className="flex flex-col md:flex-row justify-between items-start md:items-center gap-4">
@@ -538,7 +626,7 @@ const OrdersPage = () => {
           <h1 className="text-3xl font-black text-gray-900 tracking-tight">Pedidos</h1>
           <p className="text-gray-500 text-sm">Gestiona saldos, señas y notas.</p>
         </div>
-        <Dialog open={isDialogOpen} onOpenChange={(open) => { if(!open) resetForm(); setIsDialogOpen(open); }}>
+        <Dialog open={isDialogOpen} onOpenChange={(open) => { if (!open) resetForm(); setIsDialogOpen(open); }}>
           <DialogTrigger asChild>
             <Button disabled={syncing} className="bg-indigo-600 hover:bg-indigo-700 rounded-2xl h-12 px-6 font-bold shadow-lg uppercase text-xs tracking-widest">
               <Plus className="w-4 h-4 mr-2" /> Nuevo Pedido
@@ -547,7 +635,7 @@ const OrdersPage = () => {
           <DialogContent className="max-w-3xl max-h-[90vh] overflow-y-auto bg-white rounded-3xl">
             <DialogHeader><DialogTitle className="text-2xl font-black">{editingOrder ? 'Editar Pedido' : 'Crear Nuevo Pedido'}</DialogTitle></DialogHeader>
             <div className="grid gap-6 py-4">
-              
+
               {/* SECCIÓN SWITCHES CONFIGURACIÓN (GARANTÍA Y REPARACIÓN) */}
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 {/* Switch Garantía */}
@@ -560,7 +648,7 @@ const OrdersPage = () => {
                         <p className="text-[10px] text-emerald-700">Bloque legal en el PDF.</p>
                       </div>
                     </div>
-                    <button 
+                    <button
                       type="button"
                       onClick={handleWarrantyToggle}
                       className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none ${orderForm.metadata?.has_warranty ? 'bg-emerald-600' : 'bg-gray-200'}`}
@@ -569,7 +657,7 @@ const OrdersPage = () => {
                     </button>
                   </div>
 
-                  {/* ← NUEVO: Input de días, visible sólo cuando garantía está activa */}
+                  {/* Input de días, visible sólo cuando garantía está activa */}
                   <AnimatePresence>
                     {orderForm.metadata?.has_warranty && (
                       <motion.div
@@ -606,7 +694,7 @@ const OrdersPage = () => {
                       <p className="text-[10px] text-indigo-700">Habilita checklist de ingreso.</p>
                     </div>
                   </div>
-                  <button 
+                  <button
                     type="button"
                     onClick={handleRepairToggle}
                     className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none ${orderForm.metadata?.is_repair ? 'bg-indigo-600' : 'bg-gray-200'}`}
@@ -617,14 +705,14 @@ const OrdersPage = () => {
               </div>
 
               <div className="grid grid-cols-2 gap-4">
-                <div className="space-y-2"><label className="text-xs font-black uppercase text-gray-400 ml-1">Cliente *</label><Input value={orderForm.client_name} onChange={e => setOrderForm({...orderForm, client_name: e.target.value})} placeholder="Nombre completo" className="rounded-xl h-12" required /></div>
-                <div className="space-y-2"><label className="text-xs font-black uppercase text-gray-400 ml-1">Fecha</label><Input type="date" value={orderForm.order_date} onChange={e => setOrderForm({...orderForm, order_date: e.target.value})} className="rounded-xl h-12" /></div>
+                <div className="space-y-2"><label className="text-xs font-black uppercase text-gray-400 ml-1">Cliente *</label><Input value={orderForm.client_name} onChange={e => setOrderForm({ ...orderForm, client_name: e.target.value })} placeholder="Nombre completo" className="rounded-xl h-12" required /></div>
+                <div className="space-y-2"><label className="text-xs font-black uppercase text-gray-400 ml-1">Fecha</label><Input type="date" value={orderForm.order_date} onChange={e => setOrderForm({ ...orderForm, order_date: e.target.value })} className="rounded-xl h-12" /></div>
               </div>
-              <div className="space-y-2"><label className="text-xs font-black uppercase text-gray-400 ml-1">Notas</label><textarea value={orderForm.notes} onChange={e => setOrderForm({...orderForm, notes: e.target.value})} placeholder="Detalles extra..." className="w-full min-h-[80px] rounded-xl border border-input p-3 text-sm focus:ring-2 focus:ring-indigo-500 outline-none" /></div>
+              <div className="space-y-2"><label className="text-xs font-black uppercase text-gray-400 ml-1">Notas</label><textarea value={orderForm.notes} onChange={e => setOrderForm({ ...orderForm, notes: e.target.value })} placeholder="Detalles extra..." className="w-full min-h-[80px] rounded-xl border border-input p-3 text-sm focus:ring-2 focus:ring-indigo-500 outline-none" /></div>
 
               <AnimatePresence>
                 {orderForm.metadata?.is_repair && (
-                  <motion.div 
+                  <motion.div
                     initial={{ opacity: 0, height: 0 }}
                     animate={{ opacity: 1, height: 'auto' }}
                     exit={{ opacity: 0, height: 0 }}
@@ -635,7 +723,7 @@ const OrdersPage = () => {
                       {CHECKLIST_ITEMS.map((item) => (
                         <div key={item.id} className="flex items-center justify-between p-2.5 bg-white rounded-xl border border-gray-100 shadow-sm">
                           <span className="text-xs font-bold text-gray-600">{item.label}</span>
-                          <button 
+                          <button
                             type="button"
                             onClick={() => handleChecklistChange(item.id)}
                             className={`relative inline-flex h-5 w-9 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none ${orderForm.metadata?.checklist?.[item.id] ? 'bg-indigo-600' : 'bg-gray-200'}`}
@@ -667,9 +755,9 @@ const OrdersPage = () => {
               <div className="space-y-4 border rounded-2xl p-5 bg-gray-50/50 border-gray-100">
                 <h3 className="font-bold text-xs flex items-center gap-2 text-blue-600 uppercase tracking-widest"><Edit className="w-4 h-4" /> Personalizado</h3>
                 <div className="grid grid-cols-12 gap-2">
-                  <Input placeholder="Nombre" className="col-span-5 rounded-xl h-12" value={customProductForm.name} onChange={e => setCustomProductForm({...customProductForm, name: e.target.value})} />
-                  <Input type="number" placeholder="Precio" className="col-span-3 rounded-xl h-12" value={customProductForm.price} onChange={e => setCustomProductForm({...customProductForm, price: e.target.value})} />
-                  <Input type="number" placeholder="Cant" className="col-span-2 rounded-xl h-12" value={customProductForm.quantity} onChange={e => setCustomProductForm({...customProductForm, quantity: e.target.value})} />
+                  <Input placeholder="Nombre" className="col-span-5 rounded-xl h-12" value={customProductForm.name} onChange={e => setCustomProductForm({ ...customProductForm, name: e.target.value })} />
+                  <Input type="number" placeholder="Precio" className="col-span-3 rounded-xl h-12" value={customProductForm.price} onChange={e => setCustomProductForm({ ...customProductForm, price: e.target.value })} />
+                  <Input type="number" placeholder="Cant" className="col-span-2 rounded-xl h-12" value={customProductForm.quantity} onChange={e => setCustomProductForm({ ...customProductForm, quantity: e.target.value })} />
                   <Button onClick={handleAddCustomProduct} type="button" variant="secondary" className="col-span-2 h-12 rounded-xl font-bold">Sumar</Button>
                 </div>
               </div>
@@ -679,16 +767,16 @@ const OrdersPage = () => {
                   <table className="w-full text-sm">
                     <thead className="bg-gray-50 text-[10px] font-black uppercase text-gray-400"><tr><th className="p-3 text-left">Producto</th><th className="p-3 text-center">Cant.</th><th className="p-3 text-right">Precio</th><th className="p-3"></th></tr></thead>
                     <tbody className="divide-y divide-gray-100">
-                      {orderForm.products.map((p, i) => (<tr key={i}><td className="p-3 font-medium">{p.name}</td><td className="p-3 text-center font-bold">{p.quantity}</td><td className="p-3 text-right font-black">{formatCurrency(p.price)}</td><td className="p-3 text-center"><button onClick={() => removeProductFromForm(i, 'stock')} className="text-red-400"><Trash2 className="w-4 h-4" /></button></td></tr>))}
-                      {orderForm.custom_products.map((p, i) => (<tr key={i}><td className="p-3 font-medium text-blue-600">{p.name}</td><td className="p-3 text-center font-bold">{p.quantity}</td><td className="p-3 text-right font-black">{formatCurrency(p.price)}</td><td className="p-3 text-center"><button onClick={() => removeProductFromForm(i, 'custom')} className="text-red-400"><Trash2 className="w-4 h-4" /></button></td></tr>))}
+                      {orderForm.products.map((p, i) => (<tr key={`s-${i}`}><td className="p-3 font-medium">{p.name}</td><td className="p-3 text-center font-bold">{p.quantity}</td><td className="p-3 text-right font-black">{formatCurrency(p.price)}</td><td className="p-3 text-center"><button type="button" onClick={() => removeProductFromForm(i, 'stock')} className="text-red-400"><Trash2 className="w-4 h-4" /></button></td></tr>))}
+                      {orderForm.custom_products.map((p, i) => (<tr key={`c-${i}`}><td className="p-3 font-medium text-blue-600">{p.name}</td><td className="p-3 text-center font-bold">{p.quantity}</td><td className="p-3 text-right font-black">{formatCurrency(p.price)}</td><td className="p-3 text-center"><button type="button" onClick={() => removeProductFromForm(i, 'custom')} className="text-red-400"><Trash2 className="w-4 h-4" /></button></td></tr>))}
                     </tbody>
                   </table>
                 </div>
               )}
 
               <div className="grid grid-cols-2 gap-4 bg-indigo-50/30 p-5 rounded-2xl">
-                <div className="space-y-1"><label className="text-[10px] font-black uppercase text-gray-400 ml-1">Moneda</label><select className="flex h-12 w-full rounded-xl border border-input bg-white px-3 py-2 text-sm font-bold" value={orderForm.currency} onChange={e => setOrderForm({...orderForm, currency: e.target.value})}><option value="ARS">ARS ($)</option><option value="USD">USD (US$)</option></select></div>
-                <div className="space-y-1"><label className="text-[10px] font-black uppercase text-gray-400 ml-1">Abonado</label><Input type="number" value={orderForm.paid_amount} onFocus={e => e.target.select()} onChange={e => setOrderForm({...orderForm, paid_amount: e.target.value})} className="rounded-xl h-12 font-bold text-green-600" /></div>
+                <div className="space-y-1"><label className="text-[10px] font-black uppercase text-gray-400 ml-1">Moneda</label><select className="flex h-12 w-full rounded-xl border border-input bg-white px-3 py-2 text-sm font-bold" value={orderForm.currency} onChange={e => setOrderForm({ ...orderForm, currency: e.target.value })}><option value="ARS">ARS ($)</option><option value="USD">USD (US$)</option></select></div>
+                <div className="space-y-1"><label className="text-[10px] font-black uppercase text-gray-400 ml-1">Abonado</label><Input type="number" value={orderForm.paid_amount} onFocus={e => e.target.select()} onChange={e => setOrderForm({ ...orderForm, paid_amount: e.target.value })} className="rounded-xl h-12 font-bold text-green-600" /></div>
               </div>
               <div className="flex justify-between items-center bg-indigo-600 p-6 rounded-2xl text-white shadow-xl shadow-indigo-100"><span className="font-bold uppercase text-xs tracking-widest">Total</span><span className="text-3xl font-black">{orderForm.currency === 'USD' ? 'US$' : '$'}{calculateTotal().toLocaleString('es-AR')}</span></div>
             </div>
@@ -697,21 +785,73 @@ const OrdersPage = () => {
         </Dialog>
       </div>
 
+      {/* BARRA DE FILTROS */}
       <Card className="bg-white border-gray-100 rounded-3xl overflow-hidden shadow-sm">
         <CardContent className="p-6 flex flex-col md:flex-row gap-6 justify-between items-end">
           <div className="flex flex-wrap gap-4 w-full md:w-auto">
-             <div className="space-y-1"><label className="text-[10px] font-black uppercase text-gray-400 ml-1">Buscar</label><div className="relative"><Search className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-gray-400" /><Input placeholder="Cliente o nota..." className="pl-9 w-full md:w-64 rounded-xl border-gray-200" value={searchTerm} onChange={e => setSearchTerm(e.target.value)} /></div></div>
-             <div className="space-y-1"><label className="text-[10px] font-black uppercase text-gray-400 ml-1">Desde</label><Input type="date" className="w-full md:w-44 rounded-xl border-gray-200" value={dateFilter.start} onChange={e => setDateFilter({...dateFilter, start: e.target.value})} /></div>
-             <div className="space-y-1"><label className="text-[10px] font-black uppercase text-gray-400 ml-1">Hasta</label><Input type="date" className="w-full md:w-44 rounded-xl border-gray-200" value={dateFilter.end} onChange={e => setDateFilter({...dateFilter, end: e.target.value})} /></div>
-             <Button variant="outline" className="rounded-xl h-10 mt-auto font-bold uppercase text-[10px]" onClick={() => { setDateFilter({start:'', end:''}); setSearchTerm(''); }}>Limpiar</Button>
+            <div className="space-y-1">
+              <label className="text-[10px] font-black uppercase text-gray-400 ml-1">Buscar</label>
+              <div className="relative">
+                <Search className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-gray-400" />
+                <Input
+                  placeholder="Cliente o nota..."
+                  className="pl-9 w-full md:w-64 rounded-xl border-gray-200"
+                  value={searchInput}
+                  onChange={e => setSearchInput(e.target.value)}
+                />
+              </div>
+            </div>
+            <div className="space-y-1">
+              <label className="text-[10px] font-black uppercase text-gray-400 ml-1">Desde</label>
+              <Input
+                type="date"
+                className="w-full md:w-44 rounded-xl border-gray-200"
+                value={dateFilter.start}
+                onChange={e => handleDateChange('start', e.target.value)}
+              />
+            </div>
+            <div className="space-y-1">
+              <label className="text-[10px] font-black uppercase text-gray-400 ml-1">Hasta</label>
+              <Input
+                type="date"
+                className="w-full md:w-44 rounded-xl border-gray-200"
+                value={dateFilter.end}
+                onChange={e => handleDateChange('end', e.target.value)}
+              />
+            </div>
+            <Button
+              variant="outline"
+              className="rounded-xl h-10 mt-auto font-bold uppercase text-[10px]"
+              onClick={() => {
+                setDateFilter(getCurrentMonthRange());
+                setSearchInput('');
+                setSearchTerm('');
+                setCurrentPage(1);
+              }}
+            >
+              Mes actual
+            </Button>
+            <Button
+              variant="outline"
+              className="rounded-xl h-10 mt-auto font-bold uppercase text-[10px]"
+              onClick={() => {
+                setDateFilter({ start: '', end: '' });
+                setSearchInput('');
+                setSearchTerm('');
+                setCurrentPage(1);
+              }}
+            >
+              Ver todo
+            </Button>
           </div>
           <div className="flex gap-3 w-full md:w-auto">
-             <div className="px-4 py-3 bg-red-50/50 rounded-2xl border border-red-50 text-center"><p className="text-[9px] font-black uppercase text-red-400">Saldo ARS</p><p className="text-lg font-black text-red-600">${summary.pendingARS.toLocaleString('es-AR')}</p></div>
-             <div className="px-4 py-3 bg-indigo-50/50 rounded-2xl border border-indigo-50 text-center"><p className="text-[9px] font-black uppercase text-indigo-400">Saldo USD</p><p className="text-lg font-black text-indigo-600">US${summary.pendingUSD.toLocaleString('es-AR')}</p></div>
+            <div className="px-4 py-3 bg-red-50/50 rounded-2xl border border-red-50 text-center"><p className="text-[9px] font-black uppercase text-red-400">Saldo ARS</p><p className="text-lg font-black text-red-600">${summary.pendingARS.toLocaleString('es-AR')}</p></div>
+            <div className="px-4 py-3 bg-indigo-50/50 rounded-2xl border border-indigo-50 text-center"><p className="text-[9px] font-black uppercase text-indigo-400">Saldo USD</p><p className="text-lg font-black text-indigo-600">US${summary.pendingUSD.toLocaleString('es-AR')}</p></div>
           </div>
         </CardContent>
       </Card>
 
+      {/* LISTA DE PEDIDOS */}
       <div className="space-y-4">
         {loading ? (
           <div className="flex flex-col items-center justify-center p-20 text-indigo-500"><Loader2 className="w-10 h-10 animate-spin mb-4" /><p className="font-bold uppercase text-[10px]">Cargando...</p></div>
@@ -732,12 +872,12 @@ const OrdersPage = () => {
                       )}
                       {order.metadata?.has_warranty && (
                         <span className="bg-emerald-100 text-emerald-800 px-2.5 py-0.5 rounded-full text-[9px] font-black uppercase tracking-wider flex items-center gap-1">
-                          <ShieldCheck className="w-3 h-3" /> Garantía {order.metadata?.warranty_days || 30}d {/* ← NUEVO: muestra días */}
+                          <ShieldCheck className="w-3 h-3" /> Garantía {order.metadata?.warranty_days || 30}d
                         </span>
                       )}
                     </div>
                     {order.notes && (<div className="flex items-start gap-2 bg-gray-50 p-2 rounded-lg border border-gray-100"><StickyNote className="w-3.5 h-3.5 text-amber-500 mt-1 shrink-0" /><p className="text-xs text-gray-600 line-clamp-2 italic">{order.notes}</p></div>)}
-                    
+
                     <div className="flex flex-col gap-1.5 mt-1 border-l-2 border-indigo-50 pl-3">
                       {([...(order.products || []), ...(order.custom_products || [])]).map((p, idx) => (
                         <div key={idx} className="flex items-center gap-2 text-gray-700 text-[13px] font-medium leading-tight">
@@ -750,21 +890,21 @@ const OrdersPage = () => {
 
                     <div className="flex items-center gap-2 text-[10px] text-gray-400 font-bold uppercase tracking-widest"><Calendar className="w-3.5 h-3.5" />{formatDateTime(order.order_date).split(',')[0]}</div>
                   </div>
-                  
+
                   <div className="flex flex-col md:items-end justify-between gap-4">
                     <div className="text-right space-y-1">
                       <div className="flex flex-col items-end leading-tight mb-2"><span className="text-[10px] font-bold text-gray-400 uppercase tracking-widest">TOTAL</span><span className="text-4xl font-black text-gray-900 tracking-tighter">{symbol}{Number(order.total_amount).toLocaleString('es-AR')}</span></div>
                       <div className="flex gap-4 justify-end items-center text-[11px] font-bold uppercase tracking-widest">
-                          <div className="flex gap-1.5 items-center"><span className="text-green-600 opacity-60">ABONADO</span><span className="text-green-600 text-sm font-black">{symbol}{Number(order.paid_amount).toLocaleString('es-AR')}</span></div>
-                          <div className="flex gap-1.5 items-center"><span className="text-red-600 opacity-60">SALDO</span><span className="text-red-600 text-sm font-black">{symbol}{Number(order.pending_amount).toLocaleString('es-AR')}</span></div>
+                        <div className="flex gap-1.5 items-center"><span className="text-green-600 opacity-60">ABONADO</span><span className="text-green-600 text-sm font-black">{symbol}{Number(order.paid_amount).toLocaleString('es-AR')}</span></div>
+                        <div className="flex gap-1.5 items-center"><span className="text-red-600 opacity-60">SALDO</span><span className="text-red-600 text-sm font-black">{symbol}{Number(order.pending_amount).toLocaleString('es-AR')}</span></div>
                       </div>
                     </div>
                     <div className="flex gap-2">
                       <Button size="sm" variant="ghost" className="rounded-xl hover:bg-green-50 font-bold" onClick={() => generatePDF(order)} disabled={!online}><FileText className="w-4 h-4 mr-2" /> PDF</Button>
                       <Button size="sm" variant="ghost" className="rounded-xl hover:bg-indigo-50 font-bold" onClick={() => handleShowDetails(order)}><Eye className="w-4 h-4 mr-2" /> Detalle</Button>
                       <Button size="sm" variant="ghost" className="rounded-xl hover:bg-yellow-50 font-bold" onClick={() => handleEditOrder(order)}><Edit className="w-4 h-4 mr-2" /> Editar</Button>
-                      <Button size="sm" variant="ghost" className="rounded-xl hover:bg-red-50 text-red-600 font-bold" 
-                        onClick={async () => { 
+                      <Button size="sm" variant="ghost" className="rounded-xl hover:bg-red-50 text-red-600 font-bold"
+                        onClick={async () => {
                           if (!confirm("¿Eliminar pedido?")) return;
                           try {
                             if (!online) {
@@ -787,6 +927,59 @@ const OrdersPage = () => {
         )}
       </div>
 
+      {/* PAGINACIÓN */}
+      {!loading && totalCount > 0 && (
+        <div className="flex flex-col sm:flex-row items-center justify-between gap-3 bg-white rounded-2xl border border-gray-100 px-5 py-3 shadow-sm">
+          <p className="text-xs text-gray-500 font-medium">
+            Mostrando{' '}
+            <span className="font-black text-gray-800">{(currentPage - 1) * itemsPerPage + 1}</span>
+            {' – '}
+            <span className="font-black text-gray-800">{Math.min(currentPage * itemsPerPage, totalCount)}</span>
+            {' de '}
+            <span className="font-black text-gray-800">{totalCount}</span> pedidos
+          </p>
+
+          <div className="flex items-center gap-1">
+            <Button
+              size="sm"
+              variant="ghost"
+              className="rounded-xl font-bold"
+              disabled={currentPage === 1}
+              onClick={() => goToPage(Math.max(1, currentPage - 1))}
+            >
+              <ChevronLeft className="w-4 h-4" /> Anterior
+            </Button>
+
+            {pageItems.map(item =>
+              item.type === 'gap' ? (
+                <span key={item.key} className="px-1 text-gray-400">…</span>
+              ) : (
+                <Button
+                  key={item.key}
+                  size="sm"
+                  variant={item.page === currentPage ? 'default' : 'ghost'}
+                  className={`rounded-xl w-9 font-bold ${item.page === currentPage ? 'bg-indigo-600 text-white hover:bg-indigo-700' : ''}`}
+                  onClick={() => goToPage(item.page)}
+                >
+                  {item.page}
+                </Button>
+              )
+            )}
+
+            <Button
+              size="sm"
+              variant="ghost"
+              className="rounded-xl font-bold"
+              disabled={currentPage >= totalPages}
+              onClick={() => goToPage(Math.min(totalPages, currentPage + 1))}
+            >
+              Siguiente <ChevronRight className="w-4 h-4" />
+            </Button>
+          </div>
+        </div>
+      )}
+
+      {/* DETALLE */}
       <Dialog open={isDetailsOpen} onOpenChange={setIsDetailsOpen}>
         <DialogContent className="max-w-2xl bg-white rounded-3xl p-6">
           <DialogHeader><DialogTitle className="text-2xl font-black">Detalle Pedido</DialogTitle></DialogHeader>
@@ -797,7 +990,6 @@ const OrdersPage = () => {
                 <div className="text-right">
                   <p className="text-[10px] text-gray-400 font-black uppercase">Estado</p>
                   <span className={`px-3 py-1 rounded-full text-[10px] font-black uppercase ${getStatusColor(selectedOrder.status)}`}>{selectedOrder.status}</span>
-                  {/* ← NUEVO: muestra días en el panel de detalle */}
                   {selectedOrder.metadata?.has_warranty && (
                     <p className="text-[10px] text-emerald-600 font-black mt-1 flex items-center gap-1 justify-end">
                       <ShieldCheck className="w-3 h-3" /> Garantía {selectedOrder.metadata?.warranty_days || 30} días
@@ -805,7 +997,7 @@ const OrdersPage = () => {
                   )}
                 </div>
               </div>
-              
+
               {selectedOrder.metadata?.is_repair && (
                 <div className="p-4 bg-slate-50 rounded-2xl border border-slate-100 space-y-2">
                   <p className="text-[10px] text-slate-400 font-black uppercase tracking-wider">Estado Técnico Seleccionado:</p>
