@@ -17,6 +17,7 @@ import { Card, CardContent } from "@/components/ui/card";
 import { useOffline } from "@/contexts/OfflineContext";
 import {
   cacheOrders,
+  cacheBranchOrders,
   getOrdersOffline,
   computeOrdersSummaryOffline,
   upsertLocalOrder,
@@ -71,6 +72,7 @@ const OrdersPage = () => {
   const [summary, setSummary] = useState({ pendingARS: 0, pendingUSD: 0 });
   const itemsPerPage = 20;
   const requestIdRef = useRef(0);
+  const syncingAllRef = useRef(false);
 
   const totalPages = Math.max(1, Math.ceil(totalCount / itemsPerPage));
 
@@ -172,6 +174,41 @@ const OrdersPage = () => {
     }));
   };
 
+  // Sincroniza en segundo plano TODO el historial de la sucursal para tenerlo disponible offline
+  const syncAllBranchOrdersToCache = useCallback(async () => {
+    if (!branchId || !online || syncingAllRef.current) return;
+    syncingAllRef.current = true;
+    try {
+      await initOfflineDb();
+      const PAGE = 1000;
+      let offset = 0;
+      const allBranchRows = [];
+
+      while (true) {
+        const { data, error } = await supabase
+          .from("orders")
+          .select("*")
+          .eq("branch_id", branchId)
+          .order("order_date", { ascending: false })
+          .order("created_at", { ascending: false })
+          .range(offset, offset + PAGE - 1);
+
+        if (error) throw error;
+        if (!data || data.length === 0) break;
+
+        allBranchRows.push(...data);
+        if (data.length < PAGE) break;
+        offset += PAGE;
+      }
+
+      await cacheBranchOrders(branchId, allBranchRows);
+    } catch (e) {
+      console.error("Error cacheando historial completo de pedidos:", e);
+    } finally {
+      syncingAllRef.current = false;
+    }
+  }, [branchId, online]);
+
   const fetchOrders = useCallback(async () => {
     const myRequest = ++requestIdRef.current;
     setLoading(true);
@@ -205,15 +242,15 @@ const OrdersPage = () => {
         .range(from, to);
 
       if (term) {
-  query = query.or(`client_name.ilike.%${term}%,notes.ilike.%${term}%`);
-} else {
-  if (dateFilter.start) {
-    query = query.gte("order_date", `${dateFilter.start}T00:00:00-03:00`);
-  }
-  if (dateFilter.end) {
-    query = query.lte("order_date", `${dateFilter.end}T23:59:59-03:00`);
-  }
-}
+        query = query.or(`client_name.ilike.%${term}%,notes.ilike.%${term}%`);
+      } else {
+        if (dateFilter.start) {
+          query = query.gte("order_date", `${dateFilter.start}T00:00:00-03:00`);
+        }
+        if (dateFilter.end) {
+          query = query.lte("order_date", `${dateFilter.end}T23:59:59-03:00`);
+        }
+      }
 
       const { data, count, error } = await query;
 
@@ -228,17 +265,23 @@ const OrdersPage = () => {
 
       setOrders(data || []);
       setTotalCount(count || 0);
-      if (data) await cacheOrders(data);
+      if (data && data.length > 0) {
+        await cacheOrders(data);
+      }
+
+      // Asegura que todo el historial de la sucursal quede guardado para uso offline
+      syncAllBranchOrdersToCache();
     } finally {
       if (myRequest === requestIdRef.current) setLoading(false);
     }
-  }, [branchId, currentPage, itemsPerPage, searchTerm, dateFilter, online]);
+  }, [branchId, currentPage, itemsPerPage, searchTerm, dateFilter, online, syncAllBranchOrdersToCache]);
 
   const fetchSummary = useCallback(async () => {
     try {
       const term = sanitizeSearch(searchTerm);
 
       if (!online) {
+        await initOfflineDb();
         const res = await computeOrdersSummaryOffline({ branchId, dateFilter, searchTerm: term });
         setSummary(res);
         return;
@@ -258,15 +301,15 @@ const OrdersPage = () => {
           .range(offset, offset + PAGE - 1);
 
         if (term) {
-  query = query.or(`client_name.ilike.%${term}%,notes.ilike.%${term}%`);
-} else {
-  if (dateFilter.start) {
-    query = query.gte("order_date", `${dateFilter.start}T00:00:00-03:00`);
-  }
-  if (dateFilter.end) {
-    query = query.lte("order_date", `${dateFilter.end}T23:59:59-03:00`);
-  }
-}
+          query = query.or(`client_name.ilike.%${term}%,notes.ilike.%${term}%`);
+        } else {
+          if (dateFilter.start) {
+            query = query.gte("order_date", `${dateFilter.start}T00:00:00-03:00`);
+          }
+          if (dateFilter.end) {
+            query = query.lte("order_date", `${dateFilter.end}T23:59:59-03:00`);
+          }
+        }
         const { data, error } = await query;
         if (error) throw error;
         if (!data || data.length === 0) break;
@@ -290,8 +333,8 @@ const OrdersPage = () => {
       const { data } = await supabase.from('branches').select('name, logo_url, address, tel').eq('id', branchId).single();
       if (data) setBranchDetails(data);
     };
-    if (branchId) fetchBranchInfo();
-  }, [branchId]);
+    if (branchId && online) fetchBranchInfo();
+  }, [branchId, online]);
 
   // Pedidos: se recargan al cambiar página, filtros o búsqueda
   useEffect(() => { if (branchId) fetchOrders(); }, [branchId, fetchOrders]);
@@ -303,26 +346,32 @@ const OrdersPage = () => {
     if (!branchId || !online) return;
     const channel = supabase
       .channel(`realtime:orders:${branchId}`)
-      .on("postgres_changes", { event: "*", schema: "public", table: "orders", filter: `branch_id=eq.${branchId}` }, () => {
-        fetchOrders(); fetchSummary();
+      .on("postgres_changes", { event: "*", schema: "public", table: "orders", filter: `branch_id=eq.${branchId}` }, async () => {
+        await syncAllBranchOrdersToCache();
+        fetchOrders();
+        fetchSummary();
       })
       .subscribe();
     return () => { supabase.removeChannel(channel); };
-  }, [branchId, online, fetchOrders, fetchSummary]);
+  }, [branchId, online, fetchOrders, fetchSummary, syncAllBranchOrdersToCache]);
 
   useEffect(() => {
-    const h = () => { fetchOrders(); fetchSummary(); };
+    const h = async () => {
+      if (online) await syncAllBranchOrdersToCache();
+      fetchOrders();
+      fetchSummary();
+    };
     window.addEventListener("orders:refresh", h);
     return () => window.removeEventListener("orders:refresh", h);
-  }, [fetchOrders, fetchSummary]);
+  }, [fetchOrders, fetchSummary, syncAllBranchOrdersToCache, online]);
 
   useEffect(() => {
     const getProds = async () => {
       const { data } = await supabase.from('products').select('*').eq('branch_id', branchId);
       if (data) setProducts(data);
     };
-    if (branchId) getProds();
-  }, [branchId]);
+    if (branchId && online) getProds();
+  }, [branchId, online]);
 
   const filteredInventoryProducts = useMemo(() => {
     return products.filter(p => p.name.toLowerCase().includes(productSearch.toLowerCase()));
@@ -392,9 +441,11 @@ const OrdersPage = () => {
     try {
       if (online) {
         if (editingOrder) {
-          await supabase.from("orders").update(payload).eq("id", editingOrder.id);
+          const { data } = await supabase.from("orders").update(payload).eq("id", editingOrder.id).select().single();
+          if (data) await cacheOrders([data]);
         } else {
-          await supabase.from("orders").insert([payload]);
+          const { data } = await supabase.from("orders").insert([payload]).select().single();
+          if (data) await cacheOrders([data]);
         }
         toast({ title: editingOrder ? "Pedido actualizado" : "Pedido creado" });
       } else {
@@ -926,6 +977,7 @@ const OrdersPage = () => {
                             } else {
                               const { error } = await supabase.from('orders').delete().eq('id', order.id);
                               if (error) throw error;
+                              await deleteLocalOrder(order.id);
                             }
                             toast({ title: "Pedido eliminado" }); fetchOrders(); fetchSummary();
                           } catch (e) { toast({ title: "Error", variant: "destructive" }); }

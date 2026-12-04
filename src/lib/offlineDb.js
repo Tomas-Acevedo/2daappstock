@@ -1,4 +1,3 @@
-
 import { openDB } from "idb";
 
 const DB_NAME = "gestify_offline_db";
@@ -63,8 +62,6 @@ export async function initOfflineDb() {
       if (!db.objectStoreNames.contains("employees")) {
         const st = db.createObjectStore("employees", { keyPath: "id" });
         st.createIndex("branch_id", "branch_id");
-      } else {
-        const st = db.transaction?.objectStore?.("employees");
       }
 
       // Attendance logs (para Jornadas offline)
@@ -112,12 +109,37 @@ export async function cacheAttendance(rows) {
   return putMany("attendance_logs", rows || []);
 }
 
-// Cache Orders: reemplazo total para evitar registros fantasma
+// Actualiza o inserta pedidos puntuales sin borrar el historial completo
 export async function cacheOrders(rows) {
   const db = await initOfflineDb();
   const tx = db.transaction("orders", "readwrite");
-  await tx.store.clear();
-  for (const r of (rows || [])) tx.store.put(r);
+  for (const r of (rows || [])) {
+    if (r && r.id) tx.store.put(r);
+  }
+  await tx.done;
+}
+
+// Reemplaza el historial completo de una sucursal (conservando otras sucursales y pedidos local-*)
+export async function cacheBranchOrders(branchId, rows) {
+  if (!branchId) return;
+  const db = await initOfflineDb();
+  const tx = db.transaction("orders", "readwrite");
+  const existing = await tx.store.getAll();
+
+  for (const item of existing) {
+    const isSameBranch = item.branch_id === branchId;
+    const isLocalPending = String(item.id || "").startsWith("local-");
+    if (isSameBranch && !isLocalPending) {
+      await tx.store.delete(item.id);
+    }
+  }
+
+  for (const r of (rows || [])) {
+    if (r && r.id) {
+      await tx.store.put({ ...r, branch_id: r.branch_id || branchId });
+    }
+  }
+
   await tx.done;
 }
 
@@ -252,7 +274,7 @@ function inDateRange(orderDateIso, start, end) {
 export async function getOrdersOffline({
   branchId,
   currentPage = 1,
-  itemsPerPage = 15,
+  itemsPerPage = 20,
   searchTerm = "",
   dateFilter = { start: "", end: "" },
 }) {
