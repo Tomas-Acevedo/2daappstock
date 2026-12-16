@@ -2,7 +2,7 @@ import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { useParams } from 'react-router-dom';
 import { motion } from 'framer-motion';
 import {
-  TrendingUp, DollarSign, ShoppingBag,
+  TrendingUp, DollarSign, ShoppingBag, Wallet,
   Calendar as CalendarIcon, Clock, CreditCard,
   Trash2, ChevronLeft, ChevronRight
 } from 'lucide-react';
@@ -12,14 +12,59 @@ import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from '@/components/ui/button';
 import { toast } from '@/components/ui/use-toast';
 
+const getItemUnitCost = (item, productCostMap = {}) => {
+  const fromMap = item?.product_id ? productCostMap[item.product_id] : undefined;
+  const rawCost =
+    fromMap ??
+    item?.cost ??
+    item?.unit_cost ??
+    item?.products?.cost ??
+    0;
+  const parsed = Number(rawCost);
+  return Number.isFinite(parsed) ? parsed : 0;
+};
+
+const enrichSalesWithCosts = async (salesList = []) => {
+  if (!Array.isArray(salesList) || salesList.length === 0) return [];
+
+  const productIds = new Set();
+  for (const sale of salesList) {
+    for (const item of sale?.sale_items || []) {
+      if (item?.product_id && !item?.is_custom) {
+        productIds.add(item.product_id);
+      }
+    }
+  }
+
+  let productCostMap = {};
+  if (productIds.size > 0) {
+    const { data: prods, error } = await supabase
+      .from('products')
+      .select('id, cost')
+      .in('id', Array.from(productIds));
+
+    if (!error && Array.isArray(prods)) {
+      productCostMap = prods.reduce((acc, p) => {
+        acc[p.id] = Number(p.cost) || 0;
+        return acc;
+      }, {});
+    }
+  }
+
+  return salesList.map((sale) => ({
+    ...sale,
+    sale_items: (sale.sale_items || []).map((item) => ({
+      ...item,
+      _resolvedUnitCost: getItemUnitCost(item, productCostMap)
+    }))
+  }));
+};
+
 const SalesTable = ({ sales, loading, onDelete, paymentMethods, page, setPage, hasMore }) => {
-  // Solo mostramos "Cargando" inicial si no hay datos. 
-  // Si ya hay datos y estamos cargando (paginando), mantenemos la tabla visible para mejor UX.
   if (loading && sales.length === 0) {
     return <div className="text-center p-10 text-lg text-gray-400 font-medium">Cargando ventas...</div>;
   }
 
-  // Corregido: Solo mostrar "No se encontraron ventas" si realmente la búsqueda total dio cero en la página 1.
   if (!loading && sales.length === 0 && page === 0) {
     return (
       <div className="text-center p-12 bg-gray-50 rounded-xl border border-dashed border-gray-300 text-gray-500 text-lg">
@@ -55,13 +100,36 @@ const SalesTable = ({ sales, loading, onDelete, paymentMethods, page, setPage, h
                   </td>
                   <td className="px-6 py-6 align-top">
                     <div className="flex flex-col gap-2">
-                      {sale.sale_items?.map((item, idx) => (
-                        <span key={idx} className="text-sm text-gray-800 font-bold max-w-[350px] flex items-start gap-2">
-                          <span className="text-indigo-600 font-black min-w-[25px]">{item.quantity}x</span>
-                          <span className="flex-1">{item.product_name}</span>
-                          <span className="text-gray-400 font-semibold text-xs whitespace-nowrap">({formatCurrency(item.unit_price)})</span>
-                        </span>
-                      ))}
+                      {sale.sale_items?.map((item, idx) => {
+                        const qty = Number(item.quantity) || 0;
+                        const unitCost = Number.isFinite(Number(item._resolvedUnitCost))
+                          ? Number(item._resolvedUnitCost)
+                          : getItemUnitCost(item);
+                        const lineCost = unitCost * qty;
+                        const itemLabel = item.product_name || item.name || "Ítem personalizado";
+
+                        return (
+                          <div key={item.id || idx} className="text-sm text-gray-800 font-bold max-w-[380px] flex flex-col gap-0.5">
+                            <span className="flex items-start gap-2">
+                              <span className="text-indigo-600 font-black min-w-[25px]">{qty}x</span>
+                              <span className="flex-1">
+                                {itemLabel}
+                                {item.is_custom && (
+                                  <span className="ml-2 text-[9px] bg-amber-100 text-amber-800 px-1.5 py-0.5 rounded font-black uppercase align-middle">
+                                    Personalizado
+                                  </span>
+                                )}
+                              </span>
+                              <span className="text-gray-400 font-semibold text-xs whitespace-nowrap">
+                                ({formatCurrency(item.unit_price ?? item.price ?? 0)})
+                              </span>
+                            </span>
+                            <span className="text-[11px] text-amber-700 font-semibold pl-[33px]">
+                              Costo: {formatCurrency(lineCost)} {qty > 1 ? `(${formatCurrency(unitCost)} c/u)` : ''}
+                            </span>
+                          </div>
+                        );
+                      })}
                     </div>
                   </td>
                   <td className="px-6 py-6 align-top">
@@ -135,7 +203,14 @@ const SalesTable = ({ sales, loading, onDelete, paymentMethods, page, setPage, h
 const DashboardHome = () => {
   const { branchId } = useParams();
 
-  const [metrics, setMetrics] = useState({ periodSales: 0, orderCount: 0, customerCount: 0, averageSale: 0 });
+  const [metrics, setMetrics] = useState({
+    periodSales: 0,
+    totalCost: 0,
+    netProfit: 0,
+    orderCount: 0,
+    customerCount: 0,
+    averageSale: 0
+  });
   const [salesData, setSalesData] = useState([]);
   const [dateRange, setDateRange] = useState({ start: getArgentinaDate(), end: getArgentinaDate() });
   const [timeRange, setTimeRange] = useState({ start: '00:00', end: '23:59' });
@@ -174,21 +249,28 @@ const DashboardHome = () => {
 
       // 1. Consulta para la tabla (paginada) - Pedimos pageSize + 1 para saber si hay más
       const rangeStart = page * pageSize;
-      const rangeEnd = (page + 1) * pageSize; // Esto pide hasta el índice 20 (total 21 items)
+      const rangeEnd = (page + 1) * pageSize;
 
       let salesQuery = supabase
         .from('sales')
-        .select(`*, sale_items (product_id, quantity, product_name, unit_price)`)
+        .select(`
+          *,
+          sale_items ( * )
+        `)
         .eq('branch_id', branchId)
         .gte('created_at', startDateTime)
         .lte('created_at', endDateTime)
         .order('created_at', { ascending: false })
         .range(rangeStart, rangeEnd);
 
-      // 2. Consulta para métricas (toda la data del periodo)
+      // 2. Consulta para métricas (toda la data del periodo incluyendo ítems)
       let metricsQuery = supabase
         .from('sales')
-        .select('total, customer_name')
+        .select(`
+          total,
+          customer_name,
+          sale_items ( * )
+        `)
         .eq('branch_id', branchId)
         .gte('created_at', startDateTime)
         .lte('created_at', endDateTime);
@@ -203,28 +285,40 @@ const DashboardHome = () => {
       if (salesRes.error) throw salesRes.error;
       if (metricsRes.error) throw metricsRes.error;
 
-      // Lógica de Paginación Mejorada
-      const rows = salesRes.data || [];
-      if (rows.length > pageSize) {
-        // Hay una página siguiente
-        setHasMore(true);
-        setSalesData(rows.slice(0, pageSize)); // Guardamos solo los 20 para mostrar
-      } else {
-        // Es la última página
-        setHasMore(false);
-        setSalesData(rows);
-      }
+      const rawRows = salesRes.data || [];
+      const hasNextPage = rawRows.length > pageSize;
+      const slicedRows = hasNextPage ? rawRows.slice(0, pageSize) : rawRows;
 
-      // Calcular métricas
-      const allPeriodRows = metricsRes.data || [];
-      const salesTotal = allPeriodRows.reduce((acc, sale) => acc + Number(sale.total), 0);
-      const uniqueCustomers = new Set(allPeriodRows.map(s => s.customer_name)).size;
+      const allPeriodRawRows = metricsRes.data || [];
+
+      const [enrichedPageSales, enrichedPeriodSales] = await Promise.all([
+        enrichSalesWithCosts(slicedRows),
+        enrichSalesWithCosts(allPeriodRawRows)
+      ]);
+
+      setHasMore(hasNextPage);
+      setSalesData(enrichedPageSales);
+
+      // Calcular métricas incluyendo costo total y ganancia
+      const salesTotal = enrichedPeriodSales.reduce((acc, sale) => acc + Number(sale.total || 0), 0);
+      const costTotal = enrichedPeriodSales.reduce((acc, sale) => {
+        const saleCost = (sale.sale_items || []).reduce((itemAcc, item) => {
+          const qty = Number(item.quantity) || 0;
+          const unitCost = Number(item._resolvedUnitCost) || 0;
+          return itemAcc + (qty * unitCost);
+        }, 0);
+        return acc + saleCost;
+      }, 0);
+      const profitTotal = salesTotal - costTotal;
+      const uniqueCustomers = new Set(enrichedPeriodSales.map(s => s.customer_name)).size;
 
       setMetrics({
         periodSales: salesTotal,
-        orderCount: allPeriodRows.length,
+        totalCost: costTotal,
+        netProfit: profitTotal,
+        orderCount: enrichedPeriodSales.length,
         customerCount: uniqueCustomers,
-        averageSale: allPeriodRows.length > 0 ? salesTotal / allPeriodRows.length : 0
+        averageSale: enrichedPeriodSales.length > 0 ? salesTotal / enrichedPeriodSales.length : 0
       });
     } catch (error) {
       console.error("Error fetching dashboard data:", error);
@@ -238,7 +332,6 @@ const DashboardHome = () => {
     fetchDashboardData();
   }, [fetchDashboardData]);
 
-  // Resetear página al cambiar filtros
   useEffect(() => {
     setPage(0);
   }, [dateRange.start, dateRange.end, timeRange.start, timeRange.end, selectedPaymentMethod]);
@@ -276,7 +369,7 @@ const DashboardHome = () => {
     try {
       if (sale.sale_items && sale.sale_items.length > 0) {
         for (const item of sale.sale_items) {
-          if (item.product_id) {
+          if (item.product_id && !item.is_custom) {
             const { data: currentProd, error: prodError } = await supabase
               .from('products')
               .select('stock')
@@ -302,6 +395,37 @@ const DashboardHome = () => {
       toast({ title: "Error al eliminar venta", variant: "destructive" });
     }
   };
+
+  const summaryCards = [
+    {
+      title: "Facturación Total",
+      value: formatCurrency(metrics.periodSales),
+      desc: "Total facturado en rango",
+      icon: DollarSign,
+      color: "text-green-600"
+    },
+    {
+      title: "Ganancia",
+      value: formatCurrency(metrics.netProfit),
+      desc: `Facturado menos costo (${formatCurrency(metrics.totalCost)})`,
+      icon: Wallet,
+      color: metrics.netProfit >= 0 ? "text-emerald-600" : "text-red-600"
+    },
+    {
+      title: "Transacciones",
+      value: metrics.orderCount,
+      desc: "Ventas realizadas",
+      icon: ShoppingBag,
+      color: "text-indigo-600"
+    },
+    {
+      title: "Promedio por Venta",
+      value: formatCurrency(metrics.averageSale),
+      desc: "Ticket promedio",
+      icon: TrendingUp,
+      color: "text-blue-600"
+    }
+  ];
 
   return (
     <div className="space-y-6">
@@ -365,13 +489,9 @@ const DashboardHome = () => {
         </div>
       </div>
 
-      <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
-        {[
-          { title: "Ventas (Periodo)", value: formatCurrency(metrics.periodSales), desc: "Total facturado en rango", icon: DollarSign, color: "text-green-600" },
-          { title: "Transacciones", value: metrics.orderCount, desc: "Ventas realizadas", icon: ShoppingBag, color: "text-indigo-600" },
-          { title: "Promedio por Venta", value: formatCurrency(metrics.averageSale), desc: "Ticket promedio", icon: TrendingUp, color: "text-blue-600" }
-        ].map((item, i) => (
-          <motion.div key={i} initial={{ opacity: 0, y: 20 }} animate={{ opacity: 1, y: 0 }} transition={{ delay: 0.1 * (i + 1) }}>
+      <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-6">
+        {summaryCards.map((item, i) => (
+          <motion.div key={i} initial={{ opacity: 0, y: 20 }} animate={{ opacity: 1, y: 0 }} transition={{ delay: 0.08 * (i + 1) }}>
             <Card className="shadow-sm">
               <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-2">
                 <CardTitle className="text-sm font-black uppercase tracking-wider text-gray-500">{item.title}</CardTitle>

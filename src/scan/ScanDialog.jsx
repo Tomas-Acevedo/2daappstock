@@ -23,6 +23,18 @@ const getBranchIdFromPath = () => {
   } catch { return null; }
 };
 
+const formatNumberWithDots = (num) => {
+  if (num === undefined || num === null || num === '') return '';
+  const digits = num.toString().replace(/\D/g, "");
+  if (!digits) return '';
+  return Number(digits).toString().replace(/\B(?=(\d{3})+(?!\d))/g, ".");
+};
+
+const parseNumberFromDots = (str) => {
+  const digits = (str || "").toString().replace(/\D/g, "");
+  return digits ? Number(digits) : 0;
+};
+
 export default function ScanDialog() {
   const { user } = useAuth();
   const { online, refreshPending } = useOffline();
@@ -31,6 +43,8 @@ export default function ScanDialog() {
     updateProductFields, cart, addToCart, removeFromCart, clearCart, updateCartQty 
   } = useScan();
   const branchId = getBranchIdFromPath();
+
+  const isOwner = user?.profile?.role === 'owner';
 
   const [activeTab, setActiveTab] = useState("sale"); 
   const [viewProduct, setViewProduct] = useState(null);
@@ -42,15 +56,17 @@ export default function ScanDialog() {
   const [loadingData, setLoadingData] = useState(false);
   const [isProcessing, setIsProcessing] = useState(false);
 
+  const [editCost, setEditCost] = useState(0);
   const [editPrice, setEditPrice] = useState(0);
   const [editStock, setEditStock] = useState(0);
   const [saleQty, setSaleQty] = useState(1);
   const [amountReceived, setAmountReceived] = useState(0);
 
   const [customName, setCustomName] = useState("");
-  const [customPrice, setCustomPrice] = useState("");
+  const [customPrice, setCustomPrice] = useState(0);
 
   const [newName, setNewName] = useState("");
+  const [newCost, setNewCost] = useState(0);
   const [newPrice, setNewPrice] = useState(0);
   const [newStock, setNewStock] = useState(0);
   const [newCategoryId, setNewCategoryId] = useState("");
@@ -71,6 +87,7 @@ export default function ScanDialog() {
     if (!isOpen) return;
     
     setNewName("");
+    setNewCost(0);
     setNewPrice(0);
     setNewStock(0);
     setNewCategoryId("");
@@ -80,8 +97,9 @@ export default function ScanDialog() {
     if (matches?.length === 1) {
       const p = matches[0];
       setViewProduct(p);
-      setEditPrice(p.price);
-      setEditStock(p.stock);
+      setEditCost(p.cost ?? 0);
+      setEditPrice(p.price ?? 0);
+      setEditStock(p.stock ?? 0);
       setSaleQty(1);
       setAmountReceived(0);
       setActiveTab("sale");
@@ -143,8 +161,9 @@ export default function ScanDialog() {
     setActiveTab("sale"); 
     setViewProduct(null);
     setCustomName("");
-    setCustomPrice("");
+    setCustomPrice(0);
     setNewName("");
+    setNewCost(0);
     setNewPrice(0);
     setNewStock(0);
     setNewCategoryId("");
@@ -173,7 +192,7 @@ export default function ScanDialog() {
     };
     addToCart(customItem, 1);
     setCustomName('');
-    setCustomPrice('');
+    setCustomPrice(0);
   };
 
   const handleFinalizeSale = async () => {
@@ -274,8 +293,12 @@ export default function ScanDialog() {
   const createProductWithBarcode = async () => {
     if (!newName || !newCategoryId) return;
     const payload = { 
-      name: newName, price: newPrice, stock: newStock, 
-      branch_id: branchId, category_id: newCategoryId 
+      name: newName,
+      cost: isOwner ? (Number(newCost) || 0) : 0,
+      price: Number(newPrice) || 0,
+      stock: Number(newStock) || 0, 
+      branch_id: branchId,
+      category_id: newCategoryId 
     };
 
     if (!online) {
@@ -320,7 +343,13 @@ export default function ScanDialog() {
   const handleSaveEditChanges = async () => {
     if (!viewProduct) return;
 
-    await updateProductFields(viewProduct.id, { price: editPrice, stock: editStock });
+    const fieldsToUpdate = {
+      price: Number(editPrice) || 0,
+      stock: Number(editStock) || 0,
+      ...(isOwner ? { cost: Number(editCost) || 0 } : {})
+    };
+
+    await updateProductFields(viewProduct.id, fieldsToUpdate);
 
     if (online) {
       const currentIds = tempBarcodes.map(b => b.id).filter(Boolean);
@@ -341,6 +370,10 @@ export default function ScanDialog() {
       }
     }
 
+    if (isOwner) {
+      setViewProduct(prev => prev ? { ...prev, ...fieldsToUpdate } : prev);
+    }
+
     toast({ title: "Guardado con éxito" });
     window.dispatchEvent(new Event('inventory:refresh'));
     fetchProductBarcodes(viewProduct.id);
@@ -358,7 +391,6 @@ export default function ScanDialog() {
       
       toast({ title: "Código vinculado con éxito" });
 
-      // Actualizamos el estado local de products para que el cambio se refleje al instante en el diálogo y la lista
       setProducts(prev => prev.map(prod => {
         if (prod.id === p.id) {
           return {
@@ -407,21 +439,71 @@ export default function ScanDialog() {
               {activeTab === "sale" && viewProduct && (
                 <div className="text-center max-w-xl mx-auto space-y-6 animate-in zoom-in-95 duration-200">
                   <h3 className="text-3xl md:text-4xl font-black text-gray-900 tracking-tight">{viewProduct.name}</h3>
-                  <div className="grid grid-cols-2 gap-4">
-                    <div className={`p-4 rounded-2xl border ${viewProduct.stock <= 0 ? 'bg-red-50 border-red-100' : 'bg-gray-50 border-gray-100'}`}><p className="text-[10px] font-black text-gray-400 uppercase">Stock</p><p className={`text-xl font-bold ${viewProduct.stock <= 0 ? 'text-red-600' : 'text-gray-900'}`}>{viewProduct.stock} U.</p></div>
-                    <div className="bg-indigo-50 p-4 rounded-2xl border border-indigo-100"><p className="text-[10px] font-black text-indigo-400 uppercase">Precio</p><p className="text-xl font-bold text-indigo-600">{formatCurrency(viewProduct.price)}</p></div>
+                  <div className={`grid gap-4 ${isOwner ? 'grid-cols-1 sm:grid-cols-3' : 'grid-cols-2'}`}>
+                    <div className={`p-4 rounded-2xl border ${viewProduct.stock <= 0 ? 'bg-red-50 border-red-100' : 'bg-gray-50 border-gray-100'}`}>
+                      <p className="text-[10px] font-black text-gray-400 uppercase">Stock</p>
+                      <p className={`text-xl font-bold ${viewProduct.stock <= 0 ? 'text-red-600' : 'text-gray-900'}`}>{viewProduct.stock} U.</p>
+                    </div>
+                    {isOwner && (
+                      <div className="bg-amber-50 p-4 rounded-2xl border border-amber-100">
+                        <p className="text-[10px] font-black text-amber-600 uppercase">Costo</p>
+                        <p className="text-xl font-bold text-amber-700">{formatCurrency(viewProduct.cost ?? 0)}</p>
+                      </div>
+                    )}
+                    <div className="bg-indigo-50 p-4 rounded-2xl border border-indigo-100">
+                      <p className="text-[10px] font-black text-indigo-400 uppercase">Precio</p>
+                      <p className="text-xl font-bold text-indigo-600">{formatCurrency(viewProduct.price)}</p>
+                    </div>
                   </div>
                   {viewProduct.stock > 0 ? (
-                    <><div className="space-y-2"><label className="text-[10px] font-black text-gray-400 uppercase tracking-widest">Cantidad</label><Input type="number" className="text-4xl h-20 text-center font-black rounded-3xl" value={saleQty} onChange={e => setSaleQty(Number(e.target.value))} onFocus={e => e.target.select()} /></div><Button onClick={() => { if(saleQty > viewProduct.stock) { toast({title:"Sin stock", variant:"destructive"}); return; } addToCart(viewProduct, saleQty); setActiveTab("cart"); }} className="w-full py-8 rounded-3xl bg-indigo-600 text-lg font-black shadow-xl">AÑADIR AL CARRITO</Button></>
+                    <>
+                      <div className="space-y-2">
+                        <label className="text-[10px] font-black text-gray-400 uppercase tracking-widest">Cantidad</label>
+                        <Input type="number" className="text-4xl h-20 text-center font-black rounded-3xl" value={saleQty} onChange={e => setSaleQty(Number(e.target.value))} onFocus={e => e.target.select()} />
+                      </div>
+                      <Button onClick={() => { if(saleQty > viewProduct.stock) { toast({title:"Sin stock", variant:"destructive"}); return; } addToCart(viewProduct, saleQty); setActiveTab("cart"); }} className="w-full py-8 rounded-3xl bg-indigo-600 text-lg font-black shadow-xl">AÑADIR AL CARRITO</Button>
+                    </>
                   ) : <div className="text-red-600 bg-red-50 p-4 rounded-2xl font-bold border border-red-100">Sin stock disponible.</div>}
                 </div>
               )}
 
               {activeTab === "edit" && viewProduct && (
                 <div className="max-w-2xl mx-auto space-y-6">
-                  <div className="grid grid-cols-2 gap-6">
-                    <div className="bg-white p-6 rounded-3xl border border-gray-100 shadow-sm space-y-2"><p className="text-[10px] font-black text-gray-400 uppercase">Stock Físico</p><Input type="number" className="text-3xl font-bold h-16 text-center" value={editStock} onFocus={e => e.target.select()} onChange={e => setEditStock(Number(e.target.value))} /></div>
-                    <div className="bg-white p-6 rounded-3xl border border-gray-100 shadow-sm space-y-2"><p className="text-[10px] font-black text-indigo-400 uppercase">Precio Venta</p><Input type="number" className="text-3xl font-bold h-16 text-center text-indigo-600" value={editPrice} onFocus={e => e.target.select()} onChange={e => setEditPrice(Number(e.target.value))} /></div>
+                  <div className={`grid gap-6 ${isOwner ? 'grid-cols-1 sm:grid-cols-3' : 'grid-cols-2'}`}>
+                    <div className="bg-white p-6 rounded-3xl border border-gray-100 shadow-sm space-y-2">
+                      <p className="text-[10px] font-black text-gray-400 uppercase">Stock Físico</p>
+                      <Input
+                        type="number"
+                        className="text-3xl font-bold h-16 text-center"
+                        value={editStock}
+                        onFocus={e => e.target.select()}
+                        onChange={e => setEditStock(Number(e.target.value))}
+                      />
+                    </div>
+                    {isOwner && (
+                      <div className="bg-white p-6 rounded-3xl border border-amber-100 shadow-sm space-y-2">
+                        <p className="text-[10px] font-black text-amber-600 uppercase">Costo</p>
+                        <Input
+                          type="text"
+                          inputMode="numeric"
+                          className="text-3xl font-bold h-16 text-center text-amber-700"
+                          value={formatNumberWithDots(editCost)}
+                          onFocus={e => e.target.select()}
+                          onChange={e => setEditCost(parseNumberFromDots(e.target.value))}
+                        />
+                      </div>
+                    )}
+                    <div className="bg-white p-6 rounded-3xl border border-gray-100 shadow-sm space-y-2">
+                      <p className="text-[10px] font-black text-indigo-400 uppercase">Precio Venta</p>
+                      <Input
+                        type="text"
+                        inputMode="numeric"
+                        className="text-3xl font-bold h-16 text-center text-indigo-600"
+                        value={formatNumberWithDots(editPrice)}
+                        onFocus={e => e.target.select()}
+                        onChange={e => setEditPrice(parseNumberFromDots(e.target.value))}
+                      />
+                    </div>
                   </div>
 
                   <div className="bg-gray-50 p-6 rounded-3xl border border-gray-100 space-y-3">
@@ -457,7 +539,15 @@ export default function ScanDialog() {
                     </div>
                     <div className="w-full md:w-32 space-y-1">
                       <label className="text-[10px] font-black text-indigo-600 uppercase ml-1">Precio</label>
-                      <Input type="number" placeholder="0.00" className="bg-white" value={customPrice} onChange={e => setCustomPrice(e.target.value)} />
+                      <Input
+                        type="text"
+                        inputMode="numeric"
+                        placeholder="0"
+                        className="bg-white font-bold"
+                        value={customPrice ? formatNumberWithDots(customPrice) : ''}
+                        onFocus={e => e.target.select()}
+                        onChange={e => setCustomPrice(parseNumberFromDots(e.target.value))}
+                      />
                     </div>
                     <Button onClick={addCustomToCart} className="bg-indigo-600 h-10 w-full md:w-auto px-6 font-black rounded-xl"><Plus className="w-4 h-4 mr-2"/> AÑADIR</Button>
                   </div>
@@ -516,7 +606,15 @@ export default function ScanDialog() {
                         <div className="bg-white p-4 rounded-xl border border-gray-200 space-y-3 shadow-sm">
                           <div className="relative">
                             <Banknote className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-gray-400" />
-                            <Input type="number" placeholder="Paga con..." className="pl-9 bg-gray-50 border-none font-bold" value={amountReceived || ''} onFocus={e => e.target.select()} onChange={e => setAmountReceived(Number(e.target.value))} />
+                            <Input
+                              type="text"
+                              inputMode="numeric"
+                              placeholder="Paga con..."
+                              className="pl-9 bg-gray-50 border-none font-bold"
+                              value={amountReceived > 0 ? formatNumberWithDots(amountReceived) : ''}
+                              onFocus={e => e.target.select()}
+                              onChange={e => setAmountReceived(parseNumberFromDots(e.target.value))}
+                            />
                           </div>
                           {amountReceived > 0 && (
                             <div className="flex justify-between items-center pt-2 border-t border-dashed">
@@ -544,7 +642,48 @@ export default function ScanDialog() {
           ) : (
             <div className="grid grid-cols-1 lg:grid-cols-2 gap-8">
               <div className="bg-gray-50/50 p-6 rounded-[24px] border border-gray-100 flex flex-col h-[520px]"><div className="flex items-center gap-3 mb-6"><Package className="text-emerald-600 w-5 h-5" /><h3 className="text-lg font-bold">Vincular</h3></div><Input className="bg-white mb-4 shadow-sm" placeholder="Buscar..." value={search} onChange={e => setSearch(e.target.value)} /><div className="flex-1 overflow-y-auto space-y-2 pr-2 custom-scrollbar">{filteredProducts.map(p => (<div key={p.id} className="flex items-center justify-between p-4 bg-white rounded-2xl border border-gray-100 hover:border-indigo-200 transition-all shadow-sm"><p className="font-bold text-sm text-gray-800 truncate">{p.name}</p><Button size="sm" className="bg-indigo-50 hover:bg-indigo-600 text-indigo-600 hover:text-white text-[10px] font-black" onClick={() => associateBarcode(p)}>VINCULAR</Button></div>))}</div></div>
-              <div className="bg-gray-50/50 p-6 rounded-[24px] border border-gray-100 space-y-5"><div className="flex items-center gap-3 mb-6"><Plus className="text-blue-600 w-5 h-5" /><h3 className="text-lg font-bold">Nuevo Producto</h3></div><div className="space-y-1.5"><label className="text-[10px] font-black text-gray-400 uppercase">Nombre</label><Input className="bg-white rounded-xl" value={newName} onChange={e => setNewName(e.target.value)} /></div><div className="grid grid-cols-2 gap-4"><div><label className="text-[10px] font-black text-gray-400 uppercase">Precio</label><Input type="number" className="bg-white rounded-xl" value={newPrice} onFocus={e => e.target.select()} onChange={e => setNewPrice(Number(e.target.value))} /></div><div><label className="text-[10px] font-black text-gray-400 uppercase">Stock</label><Input type="number" className="bg-white rounded-xl" value={newStock} onFocus={e => e.target.select()} onChange={e => setNewStock(Number(e.target.value))} /></div></div><div className="space-y-1.5"><label className="text-[10px] font-black text-gray-400 uppercase">Categoría</label><select className="w-full h-12 px-4 bg-white border border-gray-200 rounded-xl text-sm outline-none" value={newCategoryId} onChange={e => setNewCategoryId(e.target.value)}><option value="">Elegir...</option>{categories.map(c => <option key={c.id} value={c.id}>{c.name}</option>)}</select></div><Button onClick={createProductWithBarcode} className="w-full bg-indigo-600 text-white py-8 text-lg font-black rounded-2xl shadow-lg">CREAR Y VINCULAR</Button></div>
+              <div className="bg-gray-50/50 p-6 rounded-[24px] border border-gray-100 space-y-5">
+                <div className="flex items-center gap-3 mb-6"><Plus className="text-blue-600 w-5 h-5" /><h3 className="text-lg font-bold">Nuevo Producto</h3></div>
+                <div className="space-y-1.5"><label className="text-[10px] font-black text-gray-400 uppercase">Nombre</label><Input className="bg-white rounded-xl" value={newName} onChange={e => setNewName(e.target.value)} /></div>
+                <div className={`grid gap-4 ${isOwner ? 'grid-cols-1 sm:grid-cols-3' : 'grid-cols-2'}`}>
+                  {isOwner && (
+                    <div>
+                      <label className="text-[10px] font-black text-amber-600 uppercase">Costo</label>
+                      <Input
+                        type="text"
+                        inputMode="numeric"
+                        className="bg-white rounded-xl font-bold text-amber-700"
+                        value={formatNumberWithDots(newCost)}
+                        onFocus={e => e.target.select()}
+                        onChange={e => setNewCost(parseNumberFromDots(e.target.value))}
+                      />
+                    </div>
+                  )}
+                  <div>
+                    <label className="text-[10px] font-black text-gray-400 uppercase">Precio</label>
+                    <Input
+                      type="text"
+                      inputMode="numeric"
+                      className="bg-white rounded-xl font-bold text-indigo-700"
+                      value={formatNumberWithDots(newPrice)}
+                      onFocus={e => e.target.select()}
+                      onChange={e => setNewPrice(parseNumberFromDots(e.target.value))}
+                    />
+                  </div>
+                  <div>
+                    <label className="text-[10px] font-black text-gray-400 uppercase">Stock</label>
+                    <Input
+                      type="number"
+                      className="bg-white rounded-xl"
+                      value={newStock}
+                      onFocus={e => e.target.select()}
+                      onChange={e => setNewStock(Number(e.target.value))}
+                    />
+                  </div>
+                </div>
+                <div className="space-y-1.5"><label className="text-[10px] font-black text-gray-400 uppercase">Categoría</label><select className="w-full h-12 px-4 bg-white border border-gray-200 rounded-xl text-sm outline-none" value={newCategoryId} onChange={e => setNewCategoryId(e.target.value)}><option value="">Elegir...</option>{categories.map(c => <option key={c.id} value={c.id}>{c.name}</option>)}</select></div>
+                <Button onClick={createProductWithBarcode} className="w-full bg-indigo-600 text-white py-8 text-lg font-black rounded-2xl shadow-lg">CREAR Y VINCULAR</Button>
+              </div>
             </div>
           )}
         </div>

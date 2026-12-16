@@ -55,7 +55,7 @@ const InventoryModule = () => {
   const [editingItem, setEditingItem] = useState(null);
 
   const [productForm, setProductForm] = useState({
-    name: '', category_id: '', price: 0, stock: 0
+    name: '', category_id: '', cost: 0, price: 0, stock: 0
   });
   
   const [productBarcodes, setProductBarcodes] = useState([]);
@@ -232,8 +232,9 @@ const InventoryModule = () => {
       setProductForm({
         name: product.name,
         category_id: product.category_id,
-        price: product.price,
-        stock: product.stock
+        cost: product.cost ?? 0,
+        price: product.price ?? 0,
+        stock: product.stock ?? 0
       });
       fetchProductBarcodes(product.id);
     } else {
@@ -241,6 +242,7 @@ const InventoryModule = () => {
       setProductForm({
         name: '',
         category_id: categories[0]?.id || '',
+        cost: 0,
         price: 0,
         stock: 0
       });
@@ -257,7 +259,13 @@ const InventoryModule = () => {
       return;
     }
 
-    const payload = { ...productForm, branch_id: branchId };
+    const payload = {
+      ...productForm,
+      cost: isOwner ? (Number(productForm.cost) || 0) : (Number(editingItem?.cost) || 0),
+      price: Number(productForm.price) || 0,
+      stock: Number(productForm.stock) || 0,
+      branch_id: branchId
+    };
 
     if (!online) {
       const localId = editingItem?.id || `local-product-${Date.now()}`;
@@ -442,12 +450,12 @@ const InventoryModule = () => {
   };
 
   const filteredCategories = (categories || [])
-  .filter(c => c?.branch_id === branchId)
-  .filter(c => {
-    if (!filter?.trim()) return true;
-    return c.name?.toLowerCase().includes(filter.toLowerCase());
-  })
-  .sort((a, b) => (a.name || "").localeCompare(b.name || ""));
+    .filter(c => c?.branch_id === branchId)
+    .filter(c => {
+      if (!filter?.trim()) return true;
+      return c.name?.toLowerCase().includes(filter.toLowerCase());
+    })
+    .sort((a, b) => (a.name || "").localeCompare(b.name || ""));
 
   const totalPages = Math.ceil(totalCount / itemsPerPage);
 
@@ -540,6 +548,7 @@ const InventoryModule = () => {
                 {activeTab === 'products' && (
                   <>
                     <th className="px-6 py-4 text-center">Códigos</th>
+                    {isOwner && <th className="px-6 py-4">Costo</th>}
                     <th className="px-6 py-4">Precio</th>
                     <th className="px-6 py-4 text-center">Stock</th>
                   </>
@@ -574,6 +583,9 @@ const InventoryModule = () => {
                             <span className="text-gray-400">-</span>
                           )}
                         </td>
+                        {isOwner && (
+                          <td className="px-6 py-4 font-semibold text-gray-500">{formatCurrency(item.cost || 0)}</td>
+                        )}
                         <td className="px-6 py-4 font-black text-indigo-600">{formatCurrency(item.price)}</td>
                         <td className="px-6 py-4 text-center">
                           <span className={`px-2 py-1 rounded text-[10px] font-black ${item.stock > 0 ? 'bg-green-50 text-green-600' : 'bg-red-50 text-red-600'}`}>
@@ -681,14 +693,38 @@ const InventoryModule = () => {
                 {categories.map(c => <option key={c.id} value={c.id}>{c.name}</option>)}
               </select>
             </div>
-            <div className="grid grid-cols-2 gap-3">
+            <div className={`grid ${isOwner ? 'grid-cols-3' : 'grid-cols-2'} gap-3`}>
+              {isOwner && (
+                <div className="space-y-1.5">
+                  <label className="text-[10px] font-bold text-gray-400 uppercase">Costo</label>
+                  <Input
+                    type="text"
+                    value={formatNumberWithDots(productForm.cost)}
+                    onFocus={e => e.target.select()}
+                    onChange={e => setProductForm({ ...productForm, cost: parseNumberFromDots(e.target.value) })}
+                    className="rounded-xl font-semibold text-gray-700"
+                  />
+                </div>
+              )}
               <div className="space-y-1.5">
                 <label className="text-[10px] font-bold text-indigo-400 uppercase">Precio</label>
-                <Input type="text" value={formatNumberWithDots(productForm.price)} onFocus={e => e.target.select()} onChange={e => setProductForm({ ...productForm, price: parseNumberFromDots(e.target.value) })} className="border-indigo-100 bg-indigo-50/30 font-bold text-indigo-700 rounded-xl" />
+                <Input
+                  type="text"
+                  value={formatNumberWithDots(productForm.price)}
+                  onFocus={e => e.target.select()}
+                  onChange={e => setProductForm({ ...productForm, price: parseNumberFromDots(e.target.value) })}
+                  className="border-indigo-100 bg-indigo-50/30 font-bold text-indigo-700 rounded-xl"
+                />
               </div>
               <div className="space-y-1.5">
                 <label className="text-[10px] font-bold text-gray-400 uppercase">Stock</label>
-                <Input type="number" value={productForm.stock} onFocus={e => e.target.select()} onChange={e => setProductForm({ ...productForm, stock: Number(e.target.value) })} className="rounded-xl" />
+                <Input
+                  type="number"
+                  value={productForm.stock}
+                  onFocus={e => e.target.select()}
+                  onChange={e => setProductForm({ ...productForm, stock: Number(e.target.value) })}
+                  className="rounded-xl"
+                />
               </div>
             </div>
           </div>

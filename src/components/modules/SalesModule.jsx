@@ -7,11 +7,12 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import {
   Search, ShoppingCart, Trash2, Plus, Minus,
-  Loader2, Tag, ChevronLeft, ChevronRight, Edit3, User, CheckCircle2, Settings2, Barcode
+  Loader2, Tag, ChevronLeft, ChevronRight, Edit3, Settings2, Barcode
 } from 'lucide-react';
 import { supabase } from '@/lib/customSupabaseClient';
+import { useAuth } from '@/contexts/AuthContext';
 import { toast } from '@/components/ui/use-toast';
-import { formatCurrency, formatDateTime } from '@/lib/utils';
+import { formatCurrency } from '@/lib/utils';
 import {
   Dialog,
   DialogContent,
@@ -35,9 +36,24 @@ import {
 } from "@/lib/offlineDb";
 import { useOffline } from "@/contexts/OfflineContext";
 
+const formatNumberWithDots = (num) => {
+  if (num === undefined || num === null || num === '') return '';
+  const digits = num.toString().replace(/\D/g, "");
+  if (!digits) return '';
+  return Number(digits).toString().replace(/\B(?=(\d{3})+(?!\d))/g, ".");
+};
+
+const parseNumberFromDots = (str) => {
+  const digits = (str || "").toString().replace(/\D/g, "");
+  return digits ? Number(digits) : 0;
+};
+
 const SalesModule = () => {
   const { branchId } = useParams();
-  const { online, refreshPending } = useOffline();
+  const { user } = useAuth();
+  const { online } = useOffline();
+
+  const isOwner = user?.profile?.role === 'owner';
   
   // --- CONFIGURACIÓN DE VISIBILIDAD (TRUE / FALSE) ---
   const SHOW_CUSTOMER_INPUT = false;
@@ -52,7 +68,8 @@ const SalesModule = () => {
   const [selectedCategory, setSelectedCategory] = useState('all');
 
   const [customName, setCustomName] = useState('');
-  const [customPrice, setCustomPrice] = useState('');
+  const [customCost, setCustomCost] = useState(0);
+  const [customPrice, setCustomPrice] = useState(0);
   const [customerName, setCustomerName] = useState('');
   const [needsReceipt, setNeedsReceipt] = useState('no');
 
@@ -142,7 +159,6 @@ const SalesModule = () => {
           .range(from, to);
 
         if (searchTerm) {
-          // Buscamos exclusivamente en la nueva tabla product_barcodes
           const { data: matchingBarcodes } = await supabase
             .from("product_barcodes")
             .select("product_id")
@@ -197,7 +213,6 @@ const SalesModule = () => {
     }
   }, [branchId, fetchProducts, online]);
 
-  // Escuchar eventos globales de actualización para reflejar cambios automáticos sin F5
   useEffect(() => {
     const handleRefresh = () => {
       fetchProducts();
@@ -257,8 +272,19 @@ const SalesModule = () => {
       toast({ title: "Faltan datos", variant: "destructive" });
       return;
     }
-    setCart(prev => [...prev, { id: `custom-${Date.now()}`, name: customName, price: Number(customPrice), quantity: 1, is_custom: true, stock: 999999 }]);
-    setCustomName(''); setCustomPrice('');
+    const parsedCost = isOwner ? (Number(customCost) || 0) : 0;
+    setCart(prev => [...prev, {
+      id: `custom-${Date.now()}`,
+      name: customName.trim(),
+      cost: parsedCost,
+      price: Number(customPrice),
+      quantity: 1,
+      is_custom: true,
+      stock: 999999
+    }]);
+    setCustomName('');
+    setCustomCost(0);
+    setCustomPrice(0);
   };
 
   const removeFromCart = (id) => setCart(prev => prev.filter(p => p.id !== id));
@@ -312,7 +338,15 @@ const SalesModule = () => {
           created_at: new Date().toISOString(),
           status: "pending_sync",
         };
-        const localItems = cart.map(item => ({ sale_id: localSaleId, product_id: item.is_custom ? null : item.id, name: item.name, quantity: item.quantity, price: item.price, is_custom: item.is_custom }));
+        const localItems = cart.map(item => ({
+          sale_id: localSaleId,
+          product_id: item.is_custom ? null : item.id,
+          name: item.name,
+          cost: Number(item.cost) || 0,
+          quantity: item.quantity,
+          price: item.price,
+          is_custom: !!item.is_custom
+        }));
 
         await saveLocalSale(localSale, localItems);
         await enqueueAction({
@@ -325,11 +359,28 @@ const SalesModule = () => {
 
         toast({ title: "Venta guardada (offline)" });
       } else {
-        const { data: sale, error: saleError } = await supabase.from("sales").insert([{ branch_id: branchId, customer_name: safeCustomerName, total, payment_method: finalMethodName }]).select().single();
+        const { data: sale, error: saleError } = await supabase
+          .from("sales")
+          .insert([{ branch_id: branchId, customer_name: safeCustomerName, total, payment_method: finalMethodName }])
+          .select()
+          .single();
         if (saleError) throw saleError;
 
-        const saleItems = cart.map(item => ({ sale_id: sale.id, product_id: item.is_custom ? null : item.id, product_name: item.name, quantity: item.quantity, unit_price: item.price, is_custom: item.is_custom }));
-        await supabase.from("sale_items").insert(saleItems);
+        const saleItems = cart.map(item => ({
+          sale_id: sale.id,
+          product_id: item.is_custom ? null : item.id,
+          product_name: item.name,
+          cost: Number(item.cost) || 0,
+          quantity: item.quantity,
+          unit_price: item.price,
+          is_custom: !!item.is_custom
+        }));
+
+        const { error: itemsError } = await supabase.from("sale_items").insert(saleItems);
+        if (itemsError) {
+          console.error("Error insertando sale_items:", itemsError);
+          throw itemsError;
+        }
 
         const stockToUpdate = cart.filter(i => !i.is_custom);
         if (stockToUpdate.length > 0) {
@@ -339,14 +390,16 @@ const SalesModule = () => {
         toast({ title: "Venta realizada con éxito" });
       }
 
-      setCustomerName(""); 
+      setCustomerName("");
+      setCustomCost(0);
+      setCustomPrice(0);
       setCart([]); 
       setNeedsReceipt('no');
       setSelectedPaymentMethod(null); 
       setSelectedInstallment(null);
       await fetchProducts();
     } catch (error) {
-      toast({ title: "Error al procesar", variant: "destructive" });
+      toast({ title: "Error al procesar", description: error?.message || "", variant: "destructive" });
     } finally {
       setIsProcessing(false);
     }
@@ -476,9 +529,41 @@ const SalesModule = () => {
               <div className="flex-1 overflow-y-auto">
                 <div className="p-3 bg-indigo-50/50 border-b border-indigo-100 space-y-2">
                   <p className="text-[10px] font-bold text-indigo-600 uppercase flex items-center gap-1"><Edit3 className="w-3 h-3" /> Añadir Personalizado</p>
-                  <div className="flex gap-2">
-                    <Input placeholder="Nombre..." className="h-8 text-xs bg-white" value={customName} onChange={(e) => setCustomName(e.target.value)} />
-                    <Input type="number" placeholder="Precio" className="h-8 text-xs w-24 bg-white" value={customPrice} onChange={(e) => setCustomPrice(e.target.value)} />
+                  <div className="flex flex-wrap items-end gap-2">
+                    <div className="flex-1 min-w-[110px] space-y-1">
+                      <label className="text-[9px] font-bold text-gray-500 uppercase block leading-none">Nombre</label>
+                      <Input
+                        placeholder="Ej: Envío..."
+                        className="h-8 text-xs bg-white"
+                        value={customName}
+                        onChange={(e) => setCustomName(e.target.value)}
+                      />
+                    </div>
+                    {isOwner && (
+                      <div className="w-20 space-y-1">
+                        <label className="text-[9px] font-bold text-amber-600 uppercase block leading-none">Costo</label>
+                        <Input
+                          type="text"
+                          inputMode="numeric"
+                          className="h-8 text-xs bg-white font-semibold text-amber-700"
+                          value={formatNumberWithDots(customCost)}
+                          onFocus={(e) => e.target.select()}
+                          onChange={(e) => setCustomCost(parseNumberFromDots(e.target.value))}
+                        />
+                      </div>
+                    )}
+                    <div className="w-24 space-y-1">
+                      <label className="text-[9px] font-bold text-indigo-600 uppercase block leading-none">Precio</label>
+                      <Input
+                        type="text"
+                        inputMode="numeric"
+                        placeholder="0"
+                        className="h-8 text-xs bg-white font-bold text-indigo-700"
+                        value={customPrice ? formatNumberWithDots(customPrice) : ''}
+                        onFocus={(e) => e.target.select()}
+                        onChange={(e) => setCustomPrice(parseNumberFromDots(e.target.value))}
+                      />
+                    </div>
                     <Button size="sm" className="h-8 w-8 p-0 bg-indigo-600 shrink-0" onClick={addCustomToCart}><Plus className="w-4 h-4 text-white" /></Button>
                   </div>
                 </div>
