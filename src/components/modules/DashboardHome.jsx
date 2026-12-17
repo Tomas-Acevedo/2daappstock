@@ -138,7 +138,12 @@ const SalesTable = ({ sales, loading, onDelete, paymentMethods, page, setPage, h
                         {sale.payment_method}
                       </span>
                       {(() => {
-                        const method = paymentMethods.find(m => m.name === sale.payment_method);
+                        const method = paymentMethods.find(
+                          (m) =>
+                            sale.payment_method === m.name ||
+                            (typeof sale.payment_method === 'string' &&
+                              sale.payment_method.startsWith(`${m.name} (`))
+                        );
                         if (method && Number(method.discount_percentage) > 0) {
                           return (
                             <span className="text-[10px] bg-green-500 text-white px-2 py-0.5 rounded-full font-black">
@@ -276,8 +281,9 @@ const DashboardHome = () => {
         .lte('created_at', endDateTime);
 
       if (selectedPaymentMethod !== 'all') {
-        salesQuery = salesQuery.eq('payment_method', selectedPaymentMethod);
-        metricsQuery = metricsQuery.eq('payment_method', selectedPaymentMethod);
+        const escapedMethod = selectedPaymentMethod.replace(/[%_\\]/g, '\\$&');
+        salesQuery = salesQuery.ilike('payment_method', `${escapedMethod}%`);
+        metricsQuery = metricsQuery.ilike('payment_method', `${escapedMethod}%`);
       }
 
       const [salesRes, metricsRes] = await Promise.all([salesQuery, metricsQuery]);
